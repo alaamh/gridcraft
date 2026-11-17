@@ -126,6 +126,8 @@ fn system_font_dirs() -> Vec<std::path::PathBuf> {
         "/usr/local/share/fonts/noto",
         "/usr/local/share/fonts/TTF",
         "/Library/Fonts",
+        // Last: every other installed face, by the folder scan in `installed_face`.
+        "/usr/share/fonts",
     ]
     .into_iter()
     .map(Into::into)
@@ -178,7 +180,88 @@ fn find_face(bundled: &[(&str, &'static [u8])], dirs: &[std::path::PathBuf], is_
         face.synthetic_bold = needs_synthetic_bold(name, bytes, is_bold);
         return Ok(Some(face));
     }
-    Ok(None)
+    installed_face(dirs, is_bold)
+}
+
+/// Font folders are walked this deep (`/usr/share/fonts/<package>/<file>` is two levels).
+const MAX_FONT_DEPTH: usize = 3;
+/// At most this many font files are opened in one search, so a huge folder costs bounded time.
+const MAX_FONT_FILES: usize = 4096;
+
+/// Any installed face that draws Arabic, whatever its file is called: a deployment that ships
+/// its own Arabic typeface (for example a brand font in `/usr/share/fonts/<brand>/`) gets its
+/// Arabic drawn in that face instead of as empty boxes. Folders are read in order, file names
+/// sorted, so the choice is the same on every run. For bold the heaviest face up to 900 that
+/// is at least 600 wins, else a variable face, else the regular face emboldened; for regular,
+/// the upright face nearest 400. Files that cannot be read or parsed are skipped.
+fn installed_face(dirs: &[std::path::PathBuf], is_bold: bool) -> Result<Option<Face>, Error> {
+    let mut files = Vec::new();
+    for dir in dirs {
+        collect_font_files(dir, 0, &mut files);
+        if files.len() >= MAX_FONT_FILES {
+            break;
+        }
+    }
+    files.truncate(MAX_FONT_FILES);
+    // (score, emboldened, bytes): the lower score is better.
+    let mut best: Option<(u32, bool, Vec<u8>)> = None;
+    for path in files {
+        let Some(bytes) = read_font_file(&path) else { continue };
+        let Ok(font) = FontRef::from_index(&bytes, 0) else { continue };
+        if !"العربية".chars().all(|ch| font.charmap().map(ch).is_some()) {
+            continue;
+        }
+        let attributes = font.attributes();
+        let weight = attributes.weight.value();
+        let variable = font.axes().iter().any(|axis| axis.tag() == skrifa::raw::types::Tag::new(b"wght"));
+        let italic = attributes.style != skrifa::attribute::Style::Normal;
+        let target = if is_bold { 700.0 } else { 400.0 };
+        let mut score = if variable { 0 } else { (weight - target).abs().min(1000.0) as u32 };
+        let emboldened = is_bold && !variable && weight < 600.0;
+        if emboldened {
+            // Usable only emboldened: after every real bold face.
+            score += 10_000;
+        }
+        if italic {
+            score += 20_000;
+        }
+        if best.as_ref().is_none_or(|(b, _, _)| score < *b) {
+            best = Some((score, emboldened, bytes));
+        }
+    }
+    let Some((_, emboldened, bytes)) = best else { return Ok(None) };
+    let mut face = Face::new(Cow::Owned(bytes), is_bold)?;
+    face.synthetic_bold = emboldened;
+    Ok(Some(face))
+}
+
+/// `.ttf` and `.otf` files under `dir`, sorted by name within each folder, to `MAX_FONT_DEPTH`.
+fn collect_font_files(dir: &std::path::Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
+    if depth > MAX_FONT_DEPTH || out.len() >= MAX_FONT_FILES {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut paths: Vec<std::path::PathBuf> = entries.filter_map(|entry| entry.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for path in paths {
+        if out.len() >= MAX_FONT_FILES {
+            return;
+        }
+        if path.is_dir() {
+            collect_font_files(&path, depth + 1, out);
+        } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf")) {
+            out.push(path);
+        }
+    }
+}
+
+/// A font file's bytes, `None` when it cannot be read or is over 64 MiB.
+fn read_font_file(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take((64 << 20) + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= 64 << 20).then_some(bytes)
 }
 
 /// The bundled face to use when no face matches the requested weight: regular text never borrows a bold face.
@@ -662,5 +745,37 @@ mod tests {
         assert_eq!(super::bundled_match(&[], false), None);
         assert_eq!(super::bundled_fallback(&[("Noto Sans Arabic:Bold", BOLD)], false), None);
         assert_eq!(super::bundled_fallback(&[("Noto Sans Arabic:Regular", REGULAR)], true), Some(("Noto Sans Arabic:Regular", REGULAR)));
+    }
+
+    /// A copy of the bundled Arabic face under a name nobody looks for, in a folder of its own.
+    fn arabic_face_in_a_folder(tag: &str) -> Option<std::path::PathBuf> {
+        let (_, bytes) = super::ARABIC_FONTS.iter().find(|(name, _)| !name.ends_with(":Bold"))?;
+        let dir = std::env::temp_dir().join(format!("gridcraft-arabic-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("brand")).ok()?;
+        std::fs::write(dir.join("brand/House-Regular.ttf"), bytes).ok()?;
+        std::fs::write(dir.join("brand/notes.txt"), b"not a font").ok()?;
+        Some(dir)
+    }
+
+    #[test]
+    fn an_installed_arabic_face_of_any_name_is_found() {
+        // Builds without bundled faces have nothing to copy; the lookup is the same either way.
+        let Some(dir) = arabic_face_in_a_folder("any-name") else { return };
+        let regular = super::find_face(&[], std::slice::from_ref(&dir), false);
+        assert!(matches!(regular, Ok(Some(ref face)) if !face.synthetic_bold), "found in a sub-folder under its own name");
+        // No bold face installed: bold text is the regular face, emboldened.
+        let bold = super::find_face(&[], std::slice::from_ref(&dir), true);
+        assert!(matches!(bold, Ok(Some(ref face)) if face.synthetic_bold || super::has_weight_axis(&face.bytes)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_folder_of_other_files_is_not_an_error() {
+        let dir = std::env::temp_dir().join(format!("gridcraft-arabic-none-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a/b/c/d")).unwrap();
+        std::fs::write(dir.join("a/Latin.ttf"), b"not really a font").unwrap();
+        std::fs::write(dir.join("a/b/c/d/Deep.ttf"), b"too deep to be read").unwrap();
+        assert!(matches!(super::find_face(&[], std::slice::from_ref(&dir), false), Ok(None)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
