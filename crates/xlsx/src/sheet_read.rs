@@ -330,6 +330,8 @@ fn apply_craft_sheet_part(
     for node in &sp.root.children {
         let craft_xml::Node::El(child) = node else { continue };
         match child.name.as_str() {
+            // Kept as written for readers that follow it; the writer computes its own.
+            "dimension" => sheet.file_dimension = gridcraft_model::FileDimension::from_file(from_craft_el(child).attr("ref")),
             "sheetPr" => {
                 let e = from_craft_el(child);
                 if let Some(t) = e.child("tabColor") {
