@@ -15,6 +15,7 @@ mod csv_tests;
 mod encrypted_tests;
 mod equation_tests;
 mod extlist;
+mod file_dimension;
 mod fixtures;
 mod google_sheets_dummy;
 mod ink_roundtrip;

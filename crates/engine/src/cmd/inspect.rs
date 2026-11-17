@@ -10,6 +10,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "document.inspect", "Inspect Workbook", [], None, "{} → sheets, selection, names, tables, charts, dirty, trust (local|fromFile), history", has_doc, inspect),
         cmd!(query "sheet.read", "Read Range", [], None, "{range?: \"A1:D10\" (default: used range), sheet?, formulas?: bool, formatted?: bool} → rows of values", has_doc, read),
         cmd!(query "cell.get", "Get Cell", [], None, "{cell?, sheet?} → value, formula, display text, style, comment, link, python {code, output, typeName, preview, stale}", has_doc, cell_get),
+        cmd!(query "sheet.cells", "Read Cells", [], None, "{range?: \"A1:D10\" (default: the whole sheet), sheet?} → {schema, dateSystem, sheet {index, name, visibility, dimension, usedRange}, cells: [{cell, row, col, type, value, formula?, format, formatKind, temporal?, iso?, text?}]}, every cell that holds something (docs/cli.md, `cells`)", has_doc, cells),
         cmd!(query "selection.stats", "Selection Statistics", [], None, "{} → count, sum, average, min, max", has_doc, sel_stats),
         cmd!(query "history.list", "Undo History", [], None, "{} → undo/redo labels, grouping (an undo group is open)", has_doc, history),
         cmd!(query "app.commands", "List Commands", [], None, "{search?} → ids, labels, params", always, list_commands),
@@ -62,6 +63,7 @@ fn inspect(s: &mut Session, _: &Json) -> Result<Json> {
     Ok(json!({
         "title": d.display_title(),
         "path": d.path,
+        "dateSystem": crate::cells::date_system_year(wb.date_system),
         "dirty": d.is_dirty(),
         "trust": d.trust,
         "activeSheet": wb.active_sheet(),
@@ -114,6 +116,35 @@ fn read(s: &mut Session, p: &Json) -> Result<Json> {
         rows.push(Json::Array(cols));
     }
     Ok(json!({"range": r.a1(), "sheet": sh.name, "values": rows}))
+}
+
+/// Most records one `sheet.cells` call returns, as for `sheet.read`.
+const MAX_CELL_RECORDS: usize = 1_000_000;
+
+fn cells(s: &mut Session, p: &Json) -> Result<Json> {
+    let sheet = target_sheet(s, p)?;
+    let range = match str_param(p, "range") {
+        Some(_) => Some(target_range(s, p)?),
+        None => None,
+    };
+    let d = s.doc()?;
+    let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+    let mut records = Vec::new();
+    if let Some(range) = range.or_else(|| sh.used_range()) {
+        for c in crate::cells::cells_in(sh, range) {
+            if records.len() == MAX_CELL_RECORDS {
+                return Err(bad("sheet.cells", "more than 1,000,000 cells hold something; read it in parts"));
+            }
+            records.extend(crate::cells::cell_record(&d.wb, sh, c));
+        }
+    }
+    let header = crate::cells::workbook_record(&d.wb);
+    Ok(json!({
+        "schema": header.schema,
+        "dateSystem": header.date_system,
+        "sheet": crate::cells::sheet_record(sheet, sh),
+        "cells": records,
+    }))
 }
 
 fn cell_get(s: &mut Session, p: &Json) -> Result<Json> {
