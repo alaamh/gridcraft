@@ -5,6 +5,7 @@
 //! gridcraft-cli convert <in> <out> [--sheet NAME | --all-sheets] [--gridlines] [--strict]
 //! gridcraft-cli eval <formula> [--in FILE] [--sheet S] [--cell A1] [--json]
 //! gridcraft-cli cat <file> [--range A1:D20] [--sheet S] [--formulas] [--csv]
+//! gridcraft-cli cells <file> [--sheet S] [--range A1:D20] [--recalculate]
 //! gridcraft-cli check <file-or-dir>... [--json] [--tolerance 1e-9] [--max-report N]
 //! gridcraft-cli run [--in FILE | --sample NAME] [--cmd 'id={json}']... [--script FILE.jsonl] [--out FILE] [--print RANGE] [--quiet]
 //! gridcraft-cli commands [--json] [--search X]
@@ -44,6 +45,9 @@ const USAGE: &str = "usage:
                      grid lines) for PDF; --strict writes nothing and exits 3 when anything was dropped
   gridcraft-cli eval <formula> [--in FILE] [--sheet S] [--cell A1] [--json]
   gridcraft-cli cat <file> [--range A1:D20] [--sheet S] [--formulas] [--csv]
+  gridcraft-cli cells <file> [--sheet S] [--range A1:D20] [--recalculate]
+                     every cell that holds something, one JSON line each: value, type, number
+                     format and what it makes of the number (a date, a time), as the file saved it
   gridcraft-cli check <file-or-dir>... [--json] [--tolerance 1e-9] [--max-report N]
                      cached-value calc oracle + XLSX round-trip fidelity (exit 1 on any difference)
   gridcraft-cli run [--in FILE | --sample NAME] [--cmd 'id={json}']... [--script FILE.jsonl]
@@ -116,6 +120,7 @@ fn main() -> ExitCode {
         Some("convert") => return convert_main(rest),
         Some("eval") => eval(rest),
         Some("cat") => cat(rest),
+        Some("cells") => cells(rest),
         Some("run") => run(rest),
         Some("check") => return check::main(rest),
         Some("sandbox-check") => return sandbox_check::main(rest),
@@ -529,6 +534,54 @@ fn cat(args: &[String]) -> Result<(), String> {
     a.no_extra(1)?;
     let mut s = open(path)?;
     print_range(&mut s, a.opt("range"), a.opt("sheet"), a.has("formulas"), a.has("csv"))
+}
+
+/// `cells <file> [--sheet S] [--range A1:D20] [--recalculate]`: a header line
+/// (`{"schema": "gridcraft-cells/1", "dateSystem": 1900, "sheets": N}`), then for each worksheet
+/// a `{"sheet": {...}}` line and one line per cell that holds something, row by row
+/// (`gridcraft_engine::cells`, docs/cli.md). Values are the ones the file saved, as a reader of
+/// the file sees them, unless `--recalculate` asks for GridCraft's own.
+fn cells(args: &[String]) -> Result<(), String> {
+    use gridcraft_engine::cells;
+    let a = Args::parse(args, &["sheet", "range"], &["recalculate"])?;
+    let path = a.pos(0, "<file>")?;
+    a.no_extra(1)?;
+    let range = match a.opt("range") {
+        Some(r) => Some(gridcraft_engine::core::RangeRef::parse(r).ok_or_else(|| format!("--range: not a range: `{r}`"))?),
+        None => None,
+    };
+    let wb = if a.has("recalculate") {
+        open(path)?.doc().map_err(|e| e.to_string())?.wb.clone()
+    } else {
+        let bytes = gridcraft_engine::io::read_file(path).map_err(|e| e.to_string())?;
+        let (wb, warnings) = gridcraft_engine::io::open_bytes(path, &bytes).map_err(|e| e.to_string())?;
+        for warning in &warnings {
+            eprintln!("Warning: {warning}");
+        }
+        std::sync::Arc::new(wb)
+    };
+    let sheets: Vec<usize> = match a.opt("sheet") {
+        Some(name) => match (wb.sheet_index(name), name.parse::<usize>()) {
+            (Some(i), _) => vec![i],
+            (None, Ok(i)) if i < wb.sheets.len() => vec![i],
+            _ => return Err(format!("no sheet named `{name}`")),
+        },
+        None => (0..wb.sheets.len()).collect(),
+    };
+    // Each record is written from its struct, so its fields come in the documented order.
+    outln!("{}", serde_json::to_string(&cells::workbook_record(&wb)).unwrap_or_default());
+    for i in sheets {
+        let Some(sh) = wb.sheet(i) else { continue };
+        outln!("{}", serde_json::to_string(&cells::SheetLine { sheet: cells::sheet_record(i, sh) }).unwrap_or_default());
+        if let Some(r) = range.or_else(|| sh.used_range()) {
+            for c in cells::cells_in(sh, r) {
+                if let Some(record) = cells::cell_record(&wb, sh, c) {
+                    outln!("{}", serde_json::to_string(&record).unwrap_or_default());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One command from `id={json}`, `id {json}`, `id` or `{"command": id, "params": {..}}`.

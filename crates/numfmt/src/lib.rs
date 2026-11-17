@@ -73,6 +73,93 @@ pub enum FormatKind {
     Custom,
 }
 
+impl FormatKind {
+    /// The category's name in machine-readable output (`gridcraft-cli cells`, `sheet.cells`):
+    /// `general`, `number`, `currency`, `accounting`, `date`, `time`, `percentage`, `fraction`,
+    /// `scientific`, `text`, `special` or `custom`. These names do not change.
+    pub fn name(self) -> &'static str {
+        match self {
+            FormatKind::General => "general",
+            FormatKind::Number => "number",
+            FormatKind::Currency => "currency",
+            FormatKind::Accounting => "accounting",
+            FormatKind::Date => "date",
+            FormatKind::Time => "time",
+            FormatKind::Percentage => "percentage",
+            FormatKind::Fraction => "fraction",
+            FormatKind::Scientific => "scientific",
+            FormatKind::Text => "text",
+            FormatKind::Special => "special",
+            FormatKind::Custom => "custom",
+        }
+    }
+}
+
+/// What a number stands for when the format section that shows it is a date or time section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Temporal {
+    /// A calendar day, with no time of day shown (`m/d/yyyy`, `d-mmm`, `"Due "dd mmm`).
+    Date,
+    /// A time of day, with no calendar part shown (`h:mm`, `h:mm:ss AM/PM`, `mm:ss.0`).
+    Time,
+    /// A day and a time of it (`m/d/yyyy h:mm`).
+    DateTime,
+    /// An elapsed time (`[h]:mm:ss`, `[mm]:ss`): a length of time, not a moment.
+    Duration,
+}
+
+impl Temporal {
+    /// `date`, `time`, `datetime` or `duration`. These names do not change.
+    pub fn name(self) -> &'static str {
+        match self {
+            Temporal::Date => "date",
+            Temporal::Time => "time",
+            Temporal::DateTime => "datetime",
+            Temporal::Duration => "duration",
+        }
+    }
+
+    /// The serial `value` as text, to the millisecond, in the workbook's date system `sys`:
+    /// - date: `YYYY-MM-DD`;
+    /// - time: `hh:mm:ss`, the time of day (a whole day part is not shown, as the format does not);
+    /// - datetime: `YYYY-MM-DDThh:mm:ss`;
+    /// - duration: `PT<h>H<m>M<s>S` with every hour in the hours (`PT26H0M0S`), `-` first when
+    ///   negative.
+    ///
+    /// Seconds carry `.mmm` when the milliseconds are not zero. The calendar is Excel's: in the
+    /// 1900 system serial 60 is `1900-02-29` and serial 0 is `1900-01-00`, so a date is not always
+    /// a valid ISO 8601 date. `None` for a moment outside the calendar (negative, or past
+    /// 9999-12-31) and for a duration of more than 100,000,000 days.
+    pub fn iso_text(self, value: f64, sys: DateSystem) -> Option<String> {
+        if self == Temporal::Duration {
+            const MAX_DAYS: f64 = 100_000_000.0;
+            if !value.is_finite() || value.abs() > MAX_DAYS {
+                return None;
+            }
+            // At most 8.64e15 milliseconds: exact in an f64 and well inside an i64.
+            let total = (value.abs() * 86_400_000.0).round() as i64;
+            let sign = if value < 0.0 && total > 0 { "-" } else { "" };
+            let (hours, rest) = (total / 3_600_000, total % 3_600_000);
+            let (minutes, rest) = (rest / 60_000, rest % 60_000);
+            let (second, milli) = (rest / 1000, rest % 1000);
+            let s = if milli == 0 { format!("{second}") } else { format!("{second}.{milli:03}") };
+            return Some(format!("{sign}PT{hours}H{minutes}M{s}S"));
+        }
+        let d = gridcraft_core::date::datetime_from_serial(sys, value)?;
+        let date = || format!("{:04}-{:02}-{:02}", d.year, d.month, d.day);
+        let time = || {
+            let s = if d.milli == 0 { format!("{:02}", d.second) } else { format!("{:02}.{:03}", d.second, d.milli) };
+            format!("{:02}:{:02}:{s}", d.hour, d.minute)
+        };
+        Some(match self {
+            Temporal::Date => date(),
+            Temporal::Time => time(),
+            Temporal::DateTime => format!("{}T{}", date(), time()),
+            Temporal::Duration => return None,
+        })
+    }
+}
+
 /// A formatted value ready to paint.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Formatted {
@@ -210,6 +297,24 @@ impl NumberFormat {
             return None;
         }
         Some((parts().any(DatePart::is_calendar), parts().any(|d| !d.is_calendar())))
+    }
+
+    /// What `value` stands for under this format: a date, a time, a date and time or a duration,
+    /// decided by the section that formats `value` (`0.00;[h]:mm` shows a negative number as a
+    /// duration and a positive one as a plain number). `None` when that section is not a date or
+    /// time section, and for General.
+    pub fn temporal(&self, value: f64) -> Option<Temporal> {
+        let s = self.select(value).map(|(s, _)| s).filter(|s| s.kind == SecKind::Date)?;
+        let parts = || s.toks.iter().filter_map(|t| if let Tok::Date(d) = t { Some(*d) } else { None });
+        if parts().any(DatePart::is_elapsed) {
+            return Some(Temporal::Duration);
+        }
+        match (parts().any(DatePart::is_calendar), parts().any(|d| !d.is_calendar())) {
+            (true, true) => Some(Temporal::DateTime),
+            (true, false) => Some(Temporal::Date),
+            (false, true) => Some(Temporal::Time),
+            (false, false) => None,
+        }
     }
 
     pub fn is_percent(&self) -> bool {
