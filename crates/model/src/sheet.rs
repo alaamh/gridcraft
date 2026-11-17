@@ -85,6 +85,35 @@ impl PartialEq for SheetUid {
     }
 }
 
+/// The range a sheet's file said it spans (an XLSX sheet part's `<dimension ref>`), exactly as
+/// written, for readers that follow it (`gridcraft-cli cells`). Only reading sets it: edits do not
+/// keep it up to date and the writer computes its own. It takes no part in comparing sheets, as it
+/// says nothing about their content.
+#[derive(Clone, Debug, Default)]
+pub struct FileDimension(Option<Box<str>>);
+
+impl FileDimension {
+    /// The longest reference kept: no valid one (`A1:XFD1048576`) comes near it.
+    pub const MAX_LEN: usize = 64;
+
+    /// The `ref` text a file gave, or none. A longer text than [`Self::MAX_LEN`] bytes is not a
+    /// reference and is not kept.
+    pub fn from_file(text: Option<&str>) -> FileDimension {
+        FileDimension(text.filter(|t| t.len() <= Self::MAX_LEN).map(Box::from))
+    }
+
+    /// The reference as the file wrote it, when it gave one.
+    pub fn get(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+impl PartialEq for FileDimension {
+    fn eq(&self, _: &FileDimension) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Sheet {
     pub name: String,
@@ -169,6 +198,9 @@ pub struct Sheet {
     /// tables). Goes away with the sheet; not in JSON.
     #[serde(skip)]
     pub preserved: Option<Arc<crate::preserved::Preserved>>,
+    /// The range the file said this sheet spans ([`FileDimension`]). Not in JSON.
+    #[serde(skip)]
+    pub file_dimension: FileDimension,
 }
 
 fn yes() -> bool {
@@ -232,6 +264,7 @@ impl Sheet {
             view_top_left: CellRef::default(),
             view: SheetViewMode::Normal,
             preserved: None,
+            file_dimension: FileDimension::default(),
         }
     }
 

@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
+pub mod cells;
 pub mod cf;
 mod chart_svg;
 mod clip_html;

@@ -215,6 +215,8 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
     cx.cf_ext_ids.clear();
     for e in &root.children {
         match e.name.as_str() {
+            // Kept as written for readers that follow it; the writer computes its own.
+            "dimension" => sheet.file_dimension = gridcraft_model::FileDimension::from_file(e.attr("ref")),
             "sheetPr" => {
                 if let Some(t) = e.child("tabColor") {
                     sheet.tab_color = Some(read_color(t, &cx.palette));

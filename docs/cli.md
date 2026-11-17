@@ -26,6 +26,7 @@ cargo install --path apps/gridcraft-cli     # or: cargo run -p gridcraft-cli -- 
 | `convert <in> <out> [--sheet NAME]` | `gridcraft-cli convert book.xlsx data.csv --sheet Sales` — output format from the extension: `.xlsx`, `.csv`, `.tsv`, `.json`, `.html`. |
 | `eval <formula> [--in FILE] [--sheet S] [--cell A1] [--json]` | `gridcraft-cli eval '=PMT(5%/12,360,-300000)'`; `gridcraft-cli eval '=SUM(B2:B9)' --in book.xlsx` — formulas in English with `,` between arguments. A formula that couldn't be entered in a cell (it doesn't parse, or a function gets the wrong number of arguments) is an error saying why; an unknown function is `#NAME?`, as in Excel. |
 | `cat <file> [--range R] [--sheet S] [--formulas] [--csv]` | `gridcraft-cli cat book.xlsx --range A1:F20` — aligned table of displayed values. |
+| `cells <file> [--sheet S] [--range R] [--recalculate]` | `gridcraft-cli cells book.xlsx`: every cell that holds something, one JSON line each, with its number format and what the format makes of the number (a date, a time), see below. |
 | `check <file-or-dir>... [--json] [--tolerance 1e-9] [--max-report N]` | `gridcraft-cli check corpus/` — calc oracle and XLSX round-trip fidelity, see below. |
 | `run …` | see below |
 | `commands [--json] [--search X]` | `gridcraft-cli commands --search border` — every command with its parameter docs. |
@@ -58,6 +59,58 @@ gridcraft-cli run --in book.xlsx \
 ```
 
 Command ids and parameters: `gridcraft-cli commands`.
+
+## `cells`
+
+```sh
+gridcraft-cli cells <file> [--sheet NAME|INDEX] [--range A1:D20] [--recalculate]
+```
+
+Prints every cell that holds a value, a formula or Python code, as JSON Lines, for programs that
+read a workbook: a date is a number with a date format, so telling `45306` from `2024-01-15` needs
+each cell's number format and the workbook's date system, which this gives. The schema is
+`gridcraft-cells/1`; new fields may be added, a changed meaning gets a new schema name. The engine
+command `sheet.cells` (`{sheet?, range?}`) returns the same records for one sheet.
+
+Values are the ones the file saved, as any reader of the file sees them (a formula's cached result,
+a volatile function's last value); `--recalculate` gives GridCraft's own results instead. Every
+worksheet is printed in tab order, hidden ones too, unless `--sheet` names one (by name, or by its
+position from 0 when no sheet has that name); `--range` limits each printed sheet to a range. Cells
+come row by row, left to right; a cell with only a format is not printed. Import warnings go to
+stderr.
+
+The first line describes the workbook, then each sheet has a line followed by its cells' lines:
+
+```jsonc
+{"schema":"gridcraft-cells/1","dateSystem":1900,"sheets":2}
+{"sheet":{"index":0,"name":"Invoices","visibility":"visible","dimension":"A1:K3","usedRange":"A1:K3"}}
+{"cell":"A1","row":1,"col":1,"type":"text","value":"Invoice date","format":"General","formatKind":"general"}
+{"cell":"A2","row":2,"col":1,"type":"number","value":45306.0,"format":"m/d/yyyy","formatKind":"date","temporal":"date","iso":"2024-01-15","text":"1/15/2024"}
+{"cell":"D2","row":2,"col":4,"type":"number","value":0.125,"format":"0.00%","formatKind":"percentage","text":"12.50%"}
+{"cell":"H2","row":2,"col":8,"type":"number","value":1.1041666666666667,"format":"[h]:mm:ss","formatKind":"time","temporal":"duration","iso":"PT26H30M0S","text":"26:30:00"}
+{"cell":"K2","row":2,"col":11,"type":"number","value":1.0,"formula":"=A2+1","format":"General","formatKind":"general","text":"1"}
+```
+
+| Field | Meaning |
+|---|---|
+| `schema` | `gridcraft-cells/1`. |
+| `dateSystem` | `1900` or `1904` (Excel's "1904 date system"): the day date serials count from. The same serial is a date 1,462 days later in the 1904 system. |
+| `sheets` | Worksheets in the workbook (a chart sheet holds no cells and is not one). |
+| `sheet.index`, `sheet.name` | Position among the worksheets, from 0, and the name. |
+| `sheet.visibility` | `visible`, `hidden` or `veryHidden`. |
+| `sheet.dimension` | The range the file said the sheet spans (an XLSX sheet part's `<dimension ref>`), exactly as written, or `null` when it gave none. Writers often declare it wider or narrower than the cells (some write `A1` for any sheet). |
+| `sheet.usedRange` | The smallest range holding every stored cell, formats included, or `null`. |
+| `cell`, `row`, `col` | The address, and its row and column counted from 1. |
+| `type` | `number`, `text`, `boolean`, `error`, `empty` (a formula or Python cell without a value) or `array`. |
+| `value` | As `eval --json` gives values: a number (always with its fraction, `45306.0`), a string, `true`/`false`, `null`, or `{"error": "#N/A"}`. |
+| `formula` | The formula with its `=`, only when the cell has one. |
+| `format` | The number format code the cell is shown with, as the file gave it; a built-in format id is given as its en-US code (14 is `m/d/yyyy`, 22 `m/d/yyyy h:mm`, 46 `[h]:mm:ss`, 49 `@`). `General` when it has none, and for a code longer than Excel's 255 characters, which shows as General. |
+| `formatKind` | The format's category: `general`, `number`, `currency`, `accounting`, `date`, `time`, `percentage`, `fraction`, `scientific`, `text`, `special` or `custom` (the Format Cells category, from the first section). |
+| `temporal` | Only for a number shown by a date or time section (the section that formats this value: `0.00;[h]:mm` shows a negative number as a duration): `date`, `time`, `datetime` or `duration` (an elapsed time such as `[h]:mm`). |
+| `iso` | With `temporal`: the number in the workbook's date system, to the millisecond. `date` `YYYY-MM-DD`, `time` `hh:mm:ss` (the time of day only, as the format shows), `datetime` `YYYY-MM-DDThh:mm:ss`, `duration` `PT<h>H<m>M<s>S` counting every hour (`PT26H30M0S`, `-` first when negative); seconds carry `.mmm` when there are milliseconds. The calendar is Excel's, so in the 1900 system serial 60 is `1900-02-29` and serial 0 is `1900-01-00`. Absent for a moment outside the calendar (a negative date, one past 9999-12-31). |
+| `text` | The value as its format shows it, whatever the column width (what Save As CSV writes). Absent when it is the stored text itself. |
+
+Exit code 0, or 1 with a message on stderr (no file, not a workbook, no such sheet, not a range).
 
 ## `check`
 
