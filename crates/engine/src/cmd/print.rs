@@ -114,7 +114,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export as PDF",
             ["File", "Export"],
             None,
-            "{path?, sheets?: active|all, range?: \"A1:F40\" (active sheet), fitToPage?: bool} → {pages, bytes, path} or {pages, bytes, base64} when no path. Honours each sheet's Page Setup.",
+            "{path?, sheets?: active|all, range?: \"A1:F40\" (active sheet), fitToPage?: bool, gridlines?: pageSetup|screen} → {pages, bytes, path, missingArabicFont} or {pages, bytes, base64, missingArabicFont} when no path. Honours each sheet's Page Setup; gridlines \"screen\" also prints the grid lines of every sheet that shows them on screen.",
             has_doc,
             export_pdf
         ),
@@ -256,7 +256,7 @@ pub fn render_pdf(wb: &Workbook, layouts: &[SheetLayout], file: &str, path: &str
 
 // ---------------------------------------------------------------- commands
 
-fn build_pdf(s: &mut Session, p: &Json, cmd: &str) -> Result<(Vec<u8>, usize)> {
+fn build_pdf(s: &mut Session, p: &Json, cmd: &str) -> Result<(Vec<u8>, usize, bool)> {
     let opts = PrintOptions::from_params(p, cmd)?;
     let d = s.doc()?;
     let lays = layouts(&d.wb, &opts);
@@ -265,22 +265,29 @@ fn build_pdf(s: &mut Session, p: &Json, cmd: &str) -> Result<(Vec<u8>, usize)> {
     if pdf.missing_arabic_font {
         s.ui_requests.push(crate::UiRequest::Message(MISSING_ARABIC_FONT.into()));
     }
-    Ok((pdf.bytes, pdf.pages))
+    Ok((pdf.bytes, pdf.pages, pdf.missing_arabic_font))
 }
 
 pub(crate) fn export_pdf(s: &mut Session, p: &Json) -> Result<Json> {
-    let (bytes, pages) = build_pdf(s, p, "file.exportPdf")?;
+    let (bytes, pages, missing_arabic_font) = build_pdf(s, p, "file.exportPdf")?;
+    // `missingArabicFont`: some Arabic text could not be drawn (no face for it), so a caller
+    // that must not hand on an incomplete PDF (`gridcraft-cli convert --strict`) can tell.
     match str_param(p, "path").filter(|x| !x.is_empty()) {
         Some(path) => {
             crate::io::write_file(path, &bytes)?;
-            Ok(json!({"pages": pages, "bytes": bytes.len(), "path": path}))
+            Ok(json!({"pages": pages, "bytes": bytes.len(), "path": path, "missingArabicFont": missing_arabic_font}))
         }
-        None => Ok(json!({"pages": pages, "bytes": bytes.len(), "base64": crate::io::base64_encode(&bytes)})),
+        None => Ok(json!({
+            "pages": pages,
+            "bytes": bytes.len(),
+            "base64": crate::io::base64_encode(&bytes),
+            "missingArabicFont": missing_arabic_font
+        })),
     }
 }
 
 fn print(s: &mut Session, p: &Json) -> Result<Json> {
-    let (bytes, pages) = build_pdf(s, p, "file.print")?;
+    let (bytes, pages, _) = build_pdf(s, p, "file.print")?;
     let mut out = json!({"pages": pages, "bytes": bytes.len(), "base64": crate::io::base64_encode(&bytes)});
     if let Some(path) = str_param(p, "path").filter(|x| !x.is_empty()) {
         crate::io::write_file(path, &bytes)?;

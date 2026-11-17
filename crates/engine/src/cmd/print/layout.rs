@@ -105,6 +105,10 @@ pub struct PrintOptions {
     pub all_sheets: bool,
     pub range: Option<RangeRef>,
     pub fit_to_page: Option<bool>,
+    /// Print grid lines on every sheet that shows them on screen (`gridlines: "screen"`), on top
+    /// of the sheets whose Page Setup asks for them. A preview of a workbook reads better with
+    /// the grid people see in the app; Page Setup's own default (no grid lines) stays for print.
+    pub screen_gridlines: bool,
 }
 
 impl PrintOptions {
@@ -118,7 +122,12 @@ impl PrintOptions {
             Some(r) => Some(RangeRef::parse(split_sheet(r).1).ok_or_else(|| bad(cmd, format!("not a range: `{r}`")))?),
             None => None,
         };
-        Ok(PrintOptions { all_sheets, range, fit_to_page: bool_param(p, "fitToPage") })
+        let screen_gridlines = match str_param(p, "gridlines") {
+            None | Some("pageSetup") => false,
+            Some("screen") => true,
+            Some(other) => return Err(bad(cmd, format!("`gridlines` must be pageSetup or screen, not `{other}`"))),
+        };
+        Ok(PrintOptions { all_sheets, range, fit_to_page: bool_param(p, "fitToPage"), screen_gridlines })
     }
 }
 
@@ -204,7 +213,8 @@ fn title_span(t: Option<(u32, u32)>, max: u32) -> Option<(u32, u32)> {
 /// Paginates one sheet.
 pub fn layout_sheet(wb: &Workbook, si: usize, opts: &PrintOptions, range_override: Option<RangeRef>) -> Option<SheetLayout> {
     let sh = wb.sheet(si)?;
-    let st = sh.print.clone();
+    let mut st = sh.print.clone();
+    st.gridlines |= opts.screen_gridlines && sh.show_gridlines;
     let (mut pw, mut ph) = paper_size(&st.paper);
     if st.orientation == Orientation::Landscape {
         std::mem::swap(&mut pw, &mut ph);
