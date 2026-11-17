@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! gridcraft-cli info <file> [--json]
-//! gridcraft-cli convert <in> <out> [--sheet NAME]
+//! gridcraft-cli convert <in> <out> [--sheet NAME | --all-sheets] [--gridlines] [--strict]
 //! gridcraft-cli eval <formula> [--in FILE] [--sheet S] [--cell A1] [--json]
 //! gridcraft-cli cat <file> [--range A1:D20] [--sheet S] [--formulas] [--csv]
 //! gridcraft-cli check <file-or-dir>... [--json] [--tolerance 1e-9] [--max-report N]
@@ -39,7 +39,9 @@ use serde_json::{Value, json};
 
 const USAGE: &str = "usage:
   gridcraft-cli info <file> [--json]                      sheets, used ranges, tables, charts, names
-  gridcraft-cli convert <in> <out> [--sheet NAME]         xlsx/csv/tsv/json/html/pdf by extension
+  gridcraft-cli convert <in> <out> [--sheet NAME | --all-sheets] [--gridlines] [--strict]
+                     xlsx/csv/tsv/json/html/pdf by extension; --all-sheets and --gridlines (shown
+                     grid lines) for PDF; --strict writes nothing and exits 3 when anything was dropped
   gridcraft-cli eval <formula> [--in FILE] [--sheet S] [--cell A1] [--json]
   gridcraft-cli cat <file> [--range A1:D20] [--sheet S] [--formulas] [--csv]
   gridcraft-cli check <file-or-dir>... [--json] [--tolerance 1e-9] [--max-report N]
@@ -111,7 +113,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some("info") => info(rest),
-        Some("convert") => convert(rest),
+        Some("convert") => return convert_main(rest),
         Some("eval") => eval(rest),
         Some("cat") => cat(rest),
         Some("run") => run(rest),
@@ -204,9 +206,15 @@ fn exec(s: &mut Session, id: &str, params: Value) -> Result<Value, String> {
 }
 
 fn open(path: &str) -> Result<Session, String> {
+    open_with_warnings(path).map(|(s, _)| s)
+}
+
+/// The file opened, and the warnings opening it gave (also printed on stderr).
+fn open_with_warnings(path: &str) -> Result<(Session, Vec<String>), String> {
     let mut s = Session::new();
-    exec(&mut s, "file.open", json!({"path": path}))?;
-    Ok(s)
+    let opened = exec(&mut s, "file.open", json!({"path": path}))?;
+    let warnings = opened.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    Ok((s, warnings))
 }
 
 fn blank() -> Session {
@@ -317,21 +325,123 @@ fn info(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Why `convert` wrote nothing.
+enum ConvertError {
+    /// Exit 1: the message.
+    Failed(String),
+    /// Exit 3 (`--strict`): the one JSON line naming what would have been dropped.
+    Strict(String),
+}
+
+impl From<String> for ConvertError {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// `convert` for `main`: 0 written, 1 failed, 3 refused by `--strict` (its JSON line on stderr).
+fn convert_main(args: &[String]) -> ExitCode {
+    match convert_checked(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(ConvertError::Failed(e)) => {
+            eprintln!("gridcraft-cli: {e}");
+            ExitCode::FAILURE
+        }
+        Err(ConvertError::Strict(line)) => {
+            eprintln!("{line}");
+            ExitCode::from(3)
+        }
+    }
+}
+
+/// `convert` with every refusal as a message (the tests' form).
+#[cfg(test)]
 fn convert(args: &[String]) -> Result<(), String> {
-    let a = Args::parse(args, &["sheet"], &[])?;
+    convert_checked(args).map_err(|e| match e {
+        ConvertError::Failed(e) | ConvertError::Strict(e) => e,
+    })
+}
+
+/// A warning from opening a file that does not mean anything was left out of what is drawn or
+/// saved: a VBA project is kept, only not run.
+fn warning_drops_nothing(warning: &str) -> bool {
+    warning.contains("were kept but not executed")
+}
+
+/// The sheet a reader warning names as damaged or unreadable (`sheet "X" is damaged (…)`,
+/// `sheet "X" could not be read: …`), else `None`.
+fn damaged_sheet(warning: &str) -> Option<&str> {
+    let rest = warning.strip_prefix("sheet \"")?;
+    let (name, tail) = rest.split_once('"')?;
+    (tail.starts_with(" is damaged") || tail.starts_with(" could not be read")).then_some(name)
+}
+
+/// The `--strict` report for the warnings of opening a file and whether Arabic text had no face,
+/// or `None` when nothing was dropped. One JSON object, like wordcraft's strict line.
+fn strict_failure(warnings: &[String], missing_arabic_font: bool) -> Option<String> {
+    let mut damaged_sheets = Vec::new();
+    let mut dropped = Vec::new();
+    for warning in warnings.iter().filter(|w| !warning_drops_nothing(w)) {
+        match damaged_sheet(warning) {
+            Some(sheet) => damaged_sheets.push(json!({"sheet": sheet, "reason": warning})),
+            None => dropped.push(json!({"reason": warning})),
+        }
+    }
+    let missing_glyphs: Vec<Value> =
+        if missing_arabic_font { vec![json!({"script": "Arabic", "reason": "no installed or bundled face draws it"})] } else { Vec::new() };
+    if damaged_sheets.is_empty() && dropped.is_empty() && missing_glyphs.is_empty() {
+        return None;
+    }
+    Some(json!({"strict": "failed", "damaged_sheets": damaged_sheets, "dropped": dropped, "missing_glyphs": missing_glyphs}).to_string())
+}
+
+/// `convert <in> <out> [--sheet NAME | --all-sheets] [--gridlines] [--strict]`.
+/// - `--all-sheets` (PDF): every visible sheet in tab order, as Excel's "Entire workbook".
+/// - `--gridlines` (PDF): also print the grid lines of every sheet that shows them on screen.
+/// - `--strict`: when a sheet or anything else in the file could not be read, or text could not
+///   be drawn, write nothing and exit 3 with one JSON line on stderr naming it.
+fn convert_checked(args: &[String]) -> Result<(), ConvertError> {
+    let a = Args::parse(args, &["sheet"], &["all-sheets", "gridlines", "strict"])?;
     let input = a.pos(0, "<in>")?;
     let out = a.pos(1, "<out>")?;
     a.no_extra(2)?;
+    if a.has("all-sheets") && a.opt("sheet").is_some() {
+        return Err(ConvertError::Failed("--all-sheets and --sheet choose sheets two ways; give one".into()));
+    }
     let pdf = out.to_ascii_lowercase().ends_with(".pdf");
     if !pdf && gridcraft_engine::io::FileKind::from_path(out).is_none() {
-        return Err(format!("{out}: unknown output format (use .xlsx, .csv, .tsv, .json, .html or .pdf)"));
+        return Err(ConvertError::Failed(format!("{out}: unknown output format (use .xlsx, .csv, .tsv, .json, .html or .pdf)")));
     }
-    let mut s = open(input)?;
+    let (mut s, warnings) = open_with_warnings(input)?;
     activate_sheet(&mut s, a.opt("sheet"))?;
     if pdf {
-        let result = exec(&mut s, "file.exportPdf", json!({"path": out}))?;
-        eprintln!("wrote {out} ({} bytes, {} pages)", result["bytes"], result["pages"]);
+        let mut params = json!({});
+        if a.has("all-sheets") {
+            params["sheets"] = json!("all");
+        }
+        if a.has("gridlines") {
+            params["gridlines"] = json!("screen");
+        }
+        // Made in memory first: with --strict nothing is written unless it passes.
+        let result = exec(&mut s, "file.exportPdf", params)?;
+        let missing = result["missingArabicFont"].as_bool().unwrap_or(false);
+        if a.has("strict")
+            && let Some(line) = strict_failure(&warnings, missing)
+        {
+            return Err(ConvertError::Strict(line));
+        }
+        let bytes = result["base64"]
+            .as_str()
+            .and_then(gridcraft_engine::io::base64_decode)
+            .ok_or_else(|| ConvertError::Failed("the PDF could not be made".into()))?;
+        gridcraft_engine::io::write_file(out, &bytes).map_err(|e| e.to_string())?;
+        eprintln!("wrote {out} ({} bytes, {} pages)", bytes.len(), result["pages"]);
         return Ok(());
+    }
+    if a.has("strict")
+        && let Some(line) = strict_failure(&warnings, false)
+    {
+        return Err(ConvertError::Strict(line));
     }
     for warning in gridcraft_engine::cmd::file::save_losses(&s, "file.save", &json!({"path": out})).messages() {
         eprintln!("Warning: {warning}");
@@ -820,6 +930,104 @@ mod tests {
         let pdf = std::fs::read(&output).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
         assert!(pdf.windows(b"/URI (https://example.org)".len()).any(|w| w == b"/URI (https://example.org)"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("gridcraft-cli-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn save(s: &Session, path: &std::path::Path) {
+        let bytes = gridcraft_engine::io::save_file_bytes(&s.doc().unwrap().wb, path.to_str().unwrap()).unwrap();
+        gridcraft_engine::io::write_file(path.to_str().unwrap(), &bytes).unwrap();
+    }
+
+    fn arg(p: &std::path::Path) -> String {
+        p.to_string_lossy().into_owned()
+    }
+
+    /// `convert --strict`: `Err` holds the strict JSON line.
+    fn strict_report(input: &std::path::Path, output: &std::path::Path) -> Result<(), String> {
+        match convert_checked(&[arg(input), arg(output), "--strict".into()]) {
+            Ok(()) => Ok(()),
+            Err(ConvertError::Strict(line)) => Err(line),
+            Err(ConvertError::Failed(e)) => panic!("failed, not refused: {e}"),
+        }
+    }
+
+    #[test]
+    fn convert_all_sheets_puts_every_visible_sheet_in_one_pdf() {
+        let dir = temp_dir("all-sheets");
+        let (input, output) = (dir.join("two.xlsx"), dir.join("two.pdf"));
+        let mut s = blank();
+        s.execute("cell.set", json!({"cell": "A1", "input": "first sheet"})).unwrap();
+        s.execute("home.insertSheet", json!({"name": "Summary"})).unwrap();
+        s.execute("cell.set", json!({"cell": "A1", "input": "second sheet"})).unwrap();
+        s.execute("sheet.activate", json!({"sheet": 0})).unwrap();
+        save(&s, &input);
+        convert(&[arg(&input), arg(&output), "--all-sheets".into()]).unwrap();
+        let pdf = String::from_utf8_lossy(&std::fs::read(&output).unwrap()).into_owned();
+        assert!(pdf.contains("(first sheet)") && pdf.contains("(second sheet)"), "both sheets are in the PDF");
+        // The two ways of choosing sheets do not mix.
+        assert!(convert(&[arg(&input), arg(&output), "--all-sheets".into(), "--sheet".into(), "Summary".into()]).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn convert_gridlines_screen_prints_the_grid_the_sheet_shows() {
+        let dir = temp_dir("gridlines");
+        let (input, plain, grid) = (dir.join("g.xlsx"), dir.join("plain.pdf"), dir.join("grid.pdf"));
+        let mut s = blank();
+        s.execute("cell.set", json!({"cell": "B2", "input": "x"})).unwrap();
+        save(&s, &input);
+        convert(&[arg(&input), arg(&plain)]).unwrap();
+        convert(&[arg(&input), arg(&grid), "--gridlines".into()]).unwrap();
+        let strokes = |p: &std::path::Path| String::from_utf8_lossy(&std::fs::read(p).unwrap()).matches("0.69 0.69 0.69 RG").count();
+        assert_eq!(strokes(&plain), 0);
+        assert!(strokes(&grid) > 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn strict_convert_refuses_a_workbook_with_a_damaged_sheet() {
+        let dir = temp_dir("strict");
+        let (input, damaged, output) = (dir.join("ok.xlsx"), dir.join("damaged.xlsx"), dir.join("out.pdf"));
+        let mut s = blank();
+        s.execute("cell.set", json!({"cell": "A1", "input": "kept"})).unwrap();
+        save(&s, &input);
+        // The same package with its sheet's XML nested far too deep.
+        let bytes = std::fs::read(&input).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for i in 0..zip.len() {
+            let mut part = zip.by_index(i).unwrap();
+            let name = part.name().unwrap().to_string();
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut part, &mut data).unwrap();
+            if name == "xl/worksheets/sheet1.xml" {
+                let deep = "<x>".repeat(5000) + &"</x>".repeat(5000);
+                let text = String::from_utf8(data).unwrap().replacen("<sheetData>", &format!("<sheetData><row r=\"1\">{deep}</row>"), 1);
+                data = text.into_bytes();
+            }
+            out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut out, &data).unwrap();
+        }
+        std::fs::write(&damaged, out.finish().unwrap().into_inner()).unwrap();
+        // Without --strict: written, as before (the warning is printed).
+        convert(&[arg(&damaged), arg(&output)]).unwrap();
+        assert!(output.exists());
+        std::fs::remove_file(&output).unwrap();
+        // With --strict: nothing written, and the report names the sheet.
+        let report = strict_report(&damaged, &output).expect_err("refused");
+        assert!(!output.exists(), "nothing is written");
+        let line: Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(line["strict"], "failed");
+        assert_eq!(line["damaged_sheets"][0]["sheet"], "Sheet1", "{line}");
+        // A whole workbook passes.
+        strict_report(&input, &output).unwrap();
+        assert!(output.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

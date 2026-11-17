@@ -1645,3 +1645,39 @@ fn imported_xlsx_b5_envelope_uses_iso_b5_print_dimensions() {
     assert_eq!(pages, 1);
     assert!(contains(&pdf, "/MediaBox [0 0 498.9 708.66]"));
 }
+
+/// Grey grid lines (0xB0) drawn on a page: counts the stroke colour set for them.
+fn gridline_strokes(pdf: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(pdf);
+    text.matches("0.69 0.69 0.69 RG").count()
+}
+
+#[test]
+fn screen_gridlines_print_only_for_sheets_that_show_them() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "A1", "input": "shown"})).unwrap();
+    s.execute("home.insertSheet", json!({"name": "Plain"})).unwrap();
+    s.execute("cell.set", json!({"cell": "A1", "input": "hidden"})).unwrap();
+    s.execute("view.gridlines", json!({"on": false})).unwrap();
+    // Page Setup has no gridlines: nothing is drawn, as before.
+    let (pdf, pages) = pdf_of(&mut s, json!({"sheets": "all"}));
+    assert_eq!(pages, 2);
+    assert_eq!(gridline_strokes(&pdf), 0);
+    // "screen": the sheets that show grid lines on screen print them, the other does not.
+    s.execute("sheet.activate", json!({"sheet": 0})).unwrap();
+    let (only_first, _) = pdf_of(&mut s, json!({"sheets": "active", "gridlines": "screen"}));
+    s.execute("sheet.activate", json!({"sheet": 1})).unwrap();
+    let (only_second, _) = pdf_of(&mut s, json!({"sheets": "active", "gridlines": "screen"}));
+    assert!(gridline_strokes(&only_first) > 0, "the sheet that shows grid lines prints them");
+    assert_eq!(gridline_strokes(&only_second), 0, "the sheet that hides them does not");
+    // An unknown value is refused, not ignored.
+    assert!(s.execute("file.exportPdf", json!({"gridlines": "sometimes"})).is_err());
+}
+
+#[test]
+fn export_says_when_arabic_text_had_no_face() {
+    let mut s = s();
+    s.execute("cell.set", json!({"cell": "A1", "input": "مرحبا"})).unwrap();
+    let r = s.execute("file.exportPdf", json!({})).unwrap();
+    assert_eq!(r["missingArabicFont"].as_bool(), Some(!arabic_face_available()), "{r}");
+}
