@@ -3,6 +3,10 @@
 //! transports are `craft-web-host`'s (storytold/craft-libs), the same contract as the other Craft
 //! apps' bridges, with the `gridcraft:` prefix. This module is GridCraft's part of it.
 //!
+//! - `?host=frame&origin=<origin>` (an `<iframe>` in a page of another origin, `crate::frame`)
+//!   talks to that parent only, at that origin only; `gridcraft:opened` `{ name }` says a
+//!   workbook it sent is the one shown, and `gridcraft:failed` `{ error, open: true }` that it
+//!   did not open (in every host mode).
 //! - `?host=parent` (an `<iframe>`, such as a Nextcloud app) talks to the same-origin parent over
 //!   `postMessage`; `data-host="page"` on the canvas (the page's own document, no iframe) uses
 //!   DOM `CustomEvent`s on the canvas instead. `?host=parent` wins when both are present. With no
@@ -46,6 +50,8 @@ const MAX_AUTHOR_CHARS: usize = 200;
 #[derive(Clone)]
 pub struct Bridge {
     host: Rc<Host>,
+    /// Where page-mode messages go (and, framed by another origin, are carried from).
+    canvas: web_sys::HtmlCanvasElement,
     /// Names of the files handed to the host since the last frame.
     saved: Rc<RefCell<Vec<String>>>,
 }
@@ -55,13 +61,23 @@ impl Bridge {
     /// `data-host="page"` on the canvas, an unframed `?host=parent` page (it stays the normal app
     /// with downloads), or a parent on another origin.
     pub fn detect(canvas: &web_sys::HtmlCanvasElement) -> Option<Self> {
-        Some(Self { host: Rc::new(Host::connect(APP, canvas)?), saved: Rc::default() })
+        // A parent on another origin, named in the URL: page mode, carried to it (`frame`).
+        if let Some(origin) = crate::frame::connect(APP, canvas) {
+            log::info!("hosted by a framing page at {origin}");
+        }
+        Some(Self { host: Rc::new(Host::connect(APP, canvas)?), canvas: canvas.clone(), saved: Rc::default() })
     }
 
     /// Send saved and exported files to the host instead of downloading them, and hear files
     /// from it.
     pub fn connect(&self, services: &mut Services, inbox: Inbox, ctx: egui::Context) {
         self.listen(inbox, ctx);
+        // Whether each workbook the host sent opened.
+        let bridge = self.clone();
+        services.on_opened = Some(Box::new(move |name: &str, opened: Result<(), &str>| match opened {
+            Ok(()) => bridge.post(name, "opened", &[]),
+            Err(e) => bridge.post(name, "failed", &[("error", e.into()), ("open", true.into())]),
+        }));
         let bridge = self.clone();
         services.download = Some(Box::new(move |name: &str, bytes: &[u8]| {
             if let Err(e) = bridge.post_save(name, bytes) {
@@ -102,6 +118,13 @@ impl Bridge {
         self.host.post_dirty(app.session.documents().iter().any(|d| d.is_dirty()));
     }
 
+    /// `gridcraft:opened` or the open's `gridcraft:failed`, with the workbook's name.
+    fn post(&self, name: &str, kind: &str, fields: &[(&str, wasm_bindgen::JsValue)]) {
+        let mut all = vec![("name", wasm_bindgen::JsValue::from(name))];
+        all.extend(fields.iter().cloned());
+        crate::frame::post(APP, self.host.mode(), &self.canvas, kind, &all);
+    }
+
     fn post_save(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
         let name = file_name(path);
         self.host.post_save(&name, bytes, None, false)?;
@@ -109,10 +132,15 @@ impl Bridge {
         Ok(())
     }
 
+    /// A file refused before it reached the app is reported as not opened.
     fn listen(&self, inbox: Inbox, ctx: egui::Context) {
+        let bridge = self.clone();
         self.host.listen(move |message| {
-            if let Message::Open { name, data } = message {
-                deliver_open(&inbox, &ctx, &name, &data);
+            if let Message::Open { name, data } = message
+                && let Err(e) = deliver_open(&inbox, &ctx, &name, &data)
+            {
+                log::warn!("{e}");
+                bridge.post(&name, "failed", &[("error", e.as_str().into()), ("open", true.into())]);
             }
         });
     }
@@ -121,17 +149,16 @@ impl Bridge {
 /// The file an open message carries, pushed onto the inbox for the next frame, like a dropped
 /// file. A host's file is untrusted input: an oversized one is refused before it is copied into
 /// the app's memory (the data's own length, not the host's claim).
-fn deliver_open(inbox: &Inbox, ctx: &egui::Context, name: &str, data: &FileData) {
+fn deliver_open(inbox: &Inbox, ctx: &egui::Context, name: &str, data: &FileData) -> Result<(), String> {
     let FileData::Bytes(array) = data else {
-        log::warn!("host file {name} came as a File; GridCraft reads bytes only; not opened");
-        return;
+        return Err(format!("host file {name} came as a File; GridCraft reads bytes only; not opened"));
     };
     if data.size() > MAX_OPEN_BYTES as f64 {
-        log::warn!("host file is {} bytes, over the {} MiB host open limit; not opened", data.size(), MAX_OPEN_BYTES >> 20);
-        return;
+        return Err(format!("host file is {} bytes, over the {} MiB host open limit; not opened", data.size(), MAX_OPEN_BYTES >> 20));
     }
     inbox.lock().unwrap_or_else(|e| e.into_inner()).push((open_name(name), array.to_vec()));
     ctx.request_repaint();
+    Ok(())
 }
 
 fn is_workbook(name: &str) -> bool {
