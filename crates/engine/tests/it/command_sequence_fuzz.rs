@@ -52,6 +52,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("file.new", "opens another document"),
     ("file.open", "opens another document"),
     ("file.close", "closes the document under test"),
+    ("file.viewOnly", "locks the session for good: every later change and Undo are refused by design"),
     ("file.save", "writes files"),
     ("file.saveAs", "writes files"),
     ("file.exportCsv", "writes files"),

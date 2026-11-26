@@ -8,8 +8,9 @@
 //! - every sheet is protected and the workbook's structure is protected, and they stay so:
 //!   after every command any sheet a newly opened workbook brings is protected too;
 //! - every command that is an undo step by kind is refused before it runs ([`refusal`]), and so
-//!   are the changes that are not undo steps ([`EDITS_WITHOUT_UNDO`]): Undo and Redo, Save, Cut,
-//!   Close, recording actions, hiding windows. Unprotecting a sheet or the workbook is an undo
+//!   are the changes that are not undo steps ([`EDITS_WITHOUT_UNDO`]): Undo and Redo, Save, Save
+//!   As, the exports and Print, Cut, Close, recording or trusting scripts, the dictionary, hiding
+//!   windows. Unprotecting a sheet or the workbook is an undo
 //!   step, so nothing lifts the protection, with any password or none.
 //!
 //! Reading, selecting, moving between sheets, copying, finding, the views, zoom and calculation
@@ -25,8 +26,27 @@ use crate::{Json, Session, model};
 pub const VIEW_ONLY: &str = "the workbook is view only";
 
 /// Commands that change a workbook, its file or its windows without being undo steps of their own.
-pub const EDITS_WITHOUT_UNDO: &[&str] =
-    &["edit.undo", "edit.redo", "edit.cut", "file.save", "file.close", "automate.recordActions", "view.hideWindow", "window.close"];
+/// Also refused: writing the workbook out in any form (Save As, the exports, Print), recording or
+/// trusting scripts, and adding to the dictionary (RVW-758). The tests give every other command
+/// that is not an undo step a verdict of its own.
+pub const EDITS_WITHOUT_UNDO: &[&str] = &[
+    "edit.undo",
+    "edit.redo",
+    "edit.cut",
+    "file.save",
+    "file.saveAs",
+    "file.exportCsv",
+    "file.exportHtml",
+    "file.exportPdf",
+    "file.print",
+    "file.close",
+    "automate.recordActions",
+    "automate.trustScripts",
+    "macro.record",
+    "review.addToDictionary",
+    "view.hideWindow",
+    "window.close",
+];
 
 /// Why the lock refuses command `spec` now, or `None` when it lets it run (or the lock is off).
 pub fn refusal(s: &Session, spec: &CommandSpec) -> Option<&'static str> {
@@ -180,6 +200,143 @@ mod tests {
         let wb = &s.doc().unwrap().wb;
         assert!(wb.protected_structure && wb.sheets.iter().all(|sh| sh.protection.is_some()), "the new workbook");
         refused(&mut s, "cell.set", json!({"cell": "A1", "input": "x"}));
+    }
+
+    /// Every command that is not an undo step and that the lock lets run on purpose: reading,
+    /// selecting, moving, the views and dialogs, calculation, copying, a new or opened workbook
+    /// (protected as it opens) and the bytes the host asks for.
+    const READS: &[&str] = &[
+        "file.new",
+        "file.open",
+        "file.viewOnly",
+        "file.saveBytes",
+        "file.options",
+        "file.printPreview",
+        "window.activate",
+        "window.list",
+        "selection.set",
+        "selection.move",
+        "selection.next",
+        "selection.nextCorner",
+        "edit.selectAll",
+        "selection.currentRegion",
+        "selection.row",
+        "selection.column",
+        "edit.goTo",
+        "edit.goToSpecial",
+        "edit.copy",
+        "edit.clearClipboard",
+        "edit.find",
+        "edit.beginEdit",
+        "sheet.activate",
+        "sheet.next",
+        "sheet.previous",
+        "insert.chartRecommendations",
+        "control.list",
+        "data.validate",
+        "data.circleInvalid",
+        "formulas.functions",
+        "formulas.nameManager",
+        "formulas.tracePrecedents",
+        "formulas.traceDependents",
+        "formulas.traceError",
+        "formulas.selectPrecedents",
+        "formulas.selectDependents",
+        "formulas.removeArrows",
+        "formulas.errorChecking",
+        "formulas.evaluateFormula",
+        "formulas.evaluate",
+        "formulas.calculateNow",
+        "formulas.calculateSheet",
+        "review.workbookStatistics",
+        "review.checkAccessibility",
+        "review.previousComment",
+        "review.nextComment",
+        "review.showComments",
+        "review.showAllNotes",
+        "view.formulaBar",
+        "view.statusBar",
+        "document.inspect",
+        "sheet.read",
+        "cell.get",
+        "sheet.cells",
+        "selection.stats",
+        "history.list",
+        "app.commands",
+        "arrange.selectionPane",
+        "view.normal",
+        "view.pageLayout",
+        "view.pageBreakPreview",
+        "view.customViews",
+        "view.split",
+        "view.newWindow",
+        "view.arrangeAll",
+        "view.unhideWindow",
+        "view.switchWindows",
+        "view.ruler",
+        "view.showPageBreaks",
+        "view.macros",
+        "data.queriesConnections",
+        "automate.allScripts",
+        "automate.stopAction",
+        "home.addIns",
+        "formulas.recentlyUsed",
+        "formulas.financial",
+        "formulas.logical",
+        "formulas.text",
+        "formulas.dateTime",
+        "formulas.lookupReference",
+        "formulas.mathTrig",
+        "formulas.moreFunctions",
+        "formulas.watchWindow",
+        "macro.list",
+        "macro.get",
+        "macro.check",
+        "draw.pen",
+        "draw.eraser",
+        "draw.lasso",
+        "review.spelling",
+        "review.thesaurus",
+        "pivot.fields",
+        "pivot.fieldList",
+        "pivot.list",
+        "data.scenarioManager",
+        "data.validationList",
+        "view.zoom",
+        "view.zoom100",
+        "view.zoomToSelection",
+    ];
+
+    /// Every registered command has a verdict under the lock (RVW-758): refused as an undo step,
+    /// refused by name, or let run on purpose. A new command must be put in one of them.
+    #[test]
+    fn every_command_has_a_verdict_under_the_lock() {
+        let s = locked();
+        for spec in crate::cmd::command_specs() {
+            let refused = super::refusal(&s, spec).is_some();
+            let allowed = READS.contains(&spec.id);
+            assert!(refused != allowed, "{}: refused {refused}, in READS {allowed}", spec.id);
+        }
+        for id in READS {
+            assert!(crate::cmd::command_specs().iter().any(|c| c.id == *id), "{id} is not a command");
+        }
+    }
+
+    #[test]
+    fn scripts_exports_and_the_dictionary_are_refused() {
+        let mut s = locked();
+        for id in [
+            "macro.record",
+            "automate.trustScripts",
+            "review.addToDictionary",
+            "file.saveAs",
+            "file.exportCsv",
+            "file.exportHtml",
+            "file.exportPdf",
+            "file.print",
+        ] {
+            refused(&mut s, id, json!({}));
+        }
     }
 
     #[test]
