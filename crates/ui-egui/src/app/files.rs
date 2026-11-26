@@ -79,7 +79,7 @@ impl SheetApp {
     }
 
     /// Opens files that arrived asynchronously (web file picker, dropped files).
-    pub(super) fn poll_async_opens(&mut self) {
+    pub(crate) fn poll_async_opens(&mut self) {
         let arrived: Vec<(String, Vec<u8>)> = self
             .services
             .inbox
@@ -88,7 +88,11 @@ impl SheetApp {
             .unwrap_or_default();
         for (name, bytes) in arrived {
             let b64 = gridcraft_engine::io::base64_encode(&bytes);
-            match self.run("file.open", json!({"name": &name, "base64": &b64})) {
+            let opened = self.run("file.open", json!({"name": &name, "base64": &b64}));
+            if let Some(tell) = &self.services.on_opened {
+                tell(&name, opened.as_ref().map(|_| ()).map_err(String::as_str));
+            }
+            match opened {
                 // A file picked from File › Open (web) arrives here: show it, not the Backstage.
                 Ok(r) => {
                     self.backstage = None;
