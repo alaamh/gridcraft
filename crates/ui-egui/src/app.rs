@@ -215,6 +215,11 @@ impl SheetApp {
         #[cfg(not(target_arch = "wasm32"))]
         updates_ui::show(self, &ctx);
         let t = theme::Tokens::get(&ctx);
+        // A view-only viewer has no title bar (Search, Share, Save) and no File tab, whatever its
+        // address asked for (`VIEW_ONLY_HIDES`).
+        if self.session.view_only() {
+            self.chrome = crate::Chrome { title_bar: false, file_tab: false };
+        }
         // A host can turn the File tab off while Backstage is already open: close it.
         if !self.chrome.file_tab {
             self.backstage = None;
