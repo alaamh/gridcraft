@@ -2,5 +2,6 @@
 mod cells;
 mod cli;
 mod folder_confinement;
+mod pdf_fonts;
 mod sandbox;
 mod text_to_columns_quotes;

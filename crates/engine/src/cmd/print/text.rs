@@ -148,7 +148,7 @@ fn break_measured_word(word: &str, fits: &impl Fn(&str) -> bool, direction: Text
 }
 
 pub(super) fn font_for(style: &Style) -> Font {
-    Font::styled(Font::family_for(&style.font.name), style.font.bold, style.font.italic)
+    super::text_font(&style.font.name, style.font.bold, style.font.italic)
 }
 
 fn text_direction(order: ReadingOrder) -> TextDirection {

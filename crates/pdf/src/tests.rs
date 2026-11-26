@@ -1090,7 +1090,7 @@ fn arabic_fallback_sets_latin_extended_a_in_the_extended_font() {
         }
     }
     let mut subset = arabic::Subset::default();
-    let body = subset.text(Font::Helvetica, text, 12.0, TextDirection::Auto).unwrap();
+    let (body, _) = subset.text(Font::Helvetica, text, 12.0, TextDirection::Auto).unwrap();
     let ext = format!("/F{} ", EXT_FONT + Font::Helvetica.index() + 1);
     assert_eq!(body.contains(&ext), subset.uses_ext[Font::Helvetica.index()], "the page declares the extended font it uses");
     assert!(!body.contains("(?)") && !body.contains("?)"), "no letter falls back to ?: {body}");
@@ -1439,4 +1439,100 @@ fn latin_extended_letters_use_each_faces_own_resource() {
         assert!(find(&pdf, format!("/F{ext} ").as_bytes()).is_some(), "{name}: resource missing");
         assert!(find(&pdf, CID_BASE_FONT.as_bytes()).is_none(), "{name}: CJK font used");
     }
+}
+
+/// Installed faces for the tests that draw with one: the folder `GRIDCRAFT_TEST_FONTS_DIR` names
+/// (for example a folder holding Inter and Dubai). Without it those tests have nothing to draw
+/// with and return early; the face choice itself is tested in `faces::tests` without files.
+fn test_fonts() -> Option<Vec<std::path::PathBuf>> {
+    std::env::var_os("GRIDCRAFT_TEST_FONTS_DIR").map(|dir| vec![std::path::PathBuf::from(dir)])
+}
+
+/// The faces `text` drew glyphs from, in drawing order, without repeats.
+fn faces_drawn(font: Font, text: &str) -> Vec<arabic::FaceKey> {
+    let mut keys = Vec::new();
+    for item in arabic::layout(font, text, TextDirection::Auto).unwrap().items {
+        if let arabic::Item::Glyph { face, .. } = item
+            && !keys.contains(&face)
+        {
+            keys.push(face);
+        }
+    }
+    keys
+}
+
+#[test]
+fn latin_text_in_an_installed_face_is_embedded_not_helvetica() -> Result<(), Box<dyn Error>> {
+    let Some(dirs) = test_fonts() else { return Ok(()) };
+    let Some(id) = faces::resolve_in(&dirs, "Inter", false, false) else { return Err("no Inter in GRIDCRAFT_TEST_FONTS_DIR".into()) };
+    let font = Font::Installed(id);
+    assert_eq!(font.standard(), Font::Helvetica, "the standard face of the same kind stands in for missing characters");
+    let text = "Total revenue 2026: 1,234.50";
+    let mut doc = PdfDoc::new();
+    doc.add_page(400.0, 200.0).text(10.0, 50.0, 12.0, font, [0, 0, 0], text);
+    let pdf = doc.finish()?;
+    check_xref(&pdf)?;
+    assert!(find(&pdf, b"/Subtype /Type3").is_some(), "the Latin glyphs are embedded outlines");
+    assert!(find(&pdf, b"/BaseFont /Helvetica").is_none(), "no standard font is declared for text the face draws");
+    assert_eq!(utf16_entry(&pdf, "/ActualText")?, text, "the text extracts as written");
+    let shaped = text_width(font, 12.0, text);
+    assert!(shaped > 0.0 && (shaped - text_width(Font::Helvetica, 12.0, text)).abs() > 0.5, "measured with the face's own advances");
+    assert!(!width_is_char_sum(font, text, TextDirection::Auto), "wrapping measures installed text as drawn");
+    Ok(())
+}
+
+#[test]
+fn a_bold_and_an_italic_request_get_the_faces_for_them() {
+    let Some(dirs) = test_fonts() else { return };
+    let ids = [(false, false), (true, false), (false, true)].map(|(bold, italic)| faces::resolve_in(&dirs, "Inter", bold, italic));
+    let [Some(regular), Some(bold), Some(italic)] = ids else { panic!("Inter regular, bold and italic in GRIDCRAFT_TEST_FONTS_DIR") };
+    let face = |id| faces::get(id).map(|installed| (installed.face.synthetic_bold, installed.face.synthetic_italic, installed.fallback));
+    assert_eq!(face(regular), Some((false, false, Font::Helvetica)));
+    assert_eq!(face(bold), Some((false, false, Font::HelveticaBold)), "a real bold face, not the regular one emboldened");
+    assert_eq!(face(italic), Some((false, false, Font::HelveticaOblique)), "a real italic face, not slanted");
+    let dubai_italic = faces::resolve_in(&dirs, "Dubai", false, true).and_then(face);
+    assert_eq!(dubai_italic, Some((false, true, Font::HelveticaOblique)), "no italic installed: the upright face is slanted");
+}
+
+#[test]
+fn a_family_that_draws_both_scripts_draws_a_mixed_cell_alone() -> Result<(), Box<dyn Error>> {
+    let Some(dirs) = test_fonts() else { return Ok(()) };
+    let Some(id) = faces::resolve_in(&dirs, "Dubai", false, false) else { return Err("no Dubai in GRIDCRAFT_TEST_FONTS_DIR".into()) };
+    let font = Font::Installed(id);
+    for text in ["Invoice 42 فاتورة", "المجموع: 1,250.00 AED", "Q3 الربع الثالث (2026)"] {
+        assert_eq!(faces_drawn(font, text), [arabic::FaceKey::Installed(id)], "{text}: every glyph from the cell's own face");
+        let mut doc = PdfDoc::new();
+        doc.add_page(400.0, 200.0).text(10.0, 50.0, 12.0, font, [0, 0, 0], text);
+        let pdf = doc.finish()?;
+        check_xref(&pdf)?;
+        assert!(find(&pdf, b"/BaseFont /").is_none(), "{text}: no standard font at all");
+        assert_eq!(utf16_entry(&pdf, "/ActualText")?, text);
+    }
+    Ok(())
+}
+
+#[test]
+fn arabic_in_a_latin_face_borrows_the_arabic_face_and_keeps_the_latin_face() -> Result<(), Box<dyn Error>> {
+    let Some(dirs) = test_fonts() else { return Ok(()) };
+    let Some(id) = faces::resolve_in(&dirs, "Inter", true, false) else { return Err("no Inter in GRIDCRAFT_TEST_FONTS_DIR".into()) };
+    let font = Font::Installed(id);
+    let text = "Total المجموع 42";
+    if arabic::shaping(font, text) == arabic::Shaping::NoFont {
+        // No Arabic face anywhere: Arabic falls back to the standard fonts, as before.
+        return Ok(());
+    }
+    assert_eq!(
+        faces_drawn(font, text),
+        [arabic::FaceKey::Installed(id), arabic::FaceKey::Arabic { bold: true }],
+        "Latin in Inter, Arabic in the Arabic face"
+    );
+    let mut doc = PdfDoc::new();
+    let page = doc.add_page(400.0, 200.0);
+    page.text(10.0, 50.0, 12.0, font, [0, 0, 0], text);
+    assert!(page.text_vertical_extents(font, 12.0, text).is_some_and(|(ascent, descent)| ascent > 0.0 && descent > 0.0));
+    let pdf = doc.finish()?;
+    check_xref(&pdf)?;
+    assert!(find(&pdf, b"/BaseFont /Helvetica").is_none(), "neither script is left to Helvetica");
+    assert_eq!(utf16_entry(&pdf, "/ActualText")?, text);
+    Ok(())
 }
