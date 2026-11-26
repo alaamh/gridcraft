@@ -10,6 +10,13 @@ fn contains(hay: &[u8], needle: &str) -> bool {
     hay.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
 
+/// Whether the PDF prints `text`: as a standard font's string, or, set in an installed face the
+/// workbook's font family resolves to (embedded outlines), as the run's `/ActualText`.
+fn printed(pdf: &[u8], text: &str) -> bool {
+    let actual: String = text.encode_utf16().map(|unit| format!("{unit:04X}")).collect();
+    contains(pdf, &format!("({text}) Tj")) || contains(pdf, &format!("/ActualText <FEFF{actual}>"))
+}
+
 /// A sheet whose print area (F10:H20, "Outside") is not where the selection (A1:B2, "Inside") is,
 /// so printing the selection and printing the sheet give different pages.
 fn harness(jobs: Rc<RefCell<Vec<Vec<u8>>>>) -> egui_kittest::Harness<'static, SheetApp> {
@@ -54,8 +61,8 @@ fn print_selection_previews_and_prints_only_the_selected_cells() {
     h.run_steps(3);
     let jobs = jobs.borrow();
     assert_eq!(jobs.len(), 1);
-    assert!(contains(&jobs[0], "(Inside) Tj"), "the selected cell is printed");
-    assert!(!contains(&jobs[0], "(Outside) Tj"), "the print area is not");
+    assert!(printed(&jobs[0], "Inside"), "the selected cell is printed");
+    assert!(!printed(&jobs[0], "Outside"), "the print area is not");
 }
 
 #[test]
