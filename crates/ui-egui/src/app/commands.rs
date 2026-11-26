@@ -416,6 +416,10 @@ impl SheetApp {
     }
 
     pub fn open_dialog(&mut self, name: &str, params: Json) {
+        // No command search in a view-only viewer (`VIEW_ONLY_HIDES`).
+        if self.session.view_only() && crate::VIEW_ONLY_HIDES.contains(&name) {
+            return;
+        }
         if let Err(e) = self.commit_text_box_edit() {
             self.message = Some(("Text Box".into(), clean_error(&e)));
             return;
