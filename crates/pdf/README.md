@@ -31,3 +31,19 @@ page.image_rgba(Rect::new(10.0, 10.0, 24.0, 24.0), &rgba, [1, 1]);
 `Point::new(x, y)` uses the page's top-left origin, where y increases downward. `Rect::new(x, y,
 width, height)` describes the destination or link rectangle in the same coordinate system. The
 `image_rgba` pixel-size array is `[width, height]`.
+
+## Installed text faces
+
+`Font::named(family, bold, italic)` gives the font for a workbook's font family. When an installed
+face has that family (or a family that starts with it, such as `Dubai W23 Bold` for `Dubai`), or
+an installed stand-in of the same kind (Carlito for Calibri, Liberation Sans or Arimo for Arial,
+then common faces of that kind), its glyphs are embedded as Type3 outlines with the text as
+`ActualText`, measured with the face's own advances. Arabic the face lacks is drawn from the
+Arabic face of the same weight; any other character it lacks, from the standard face of the same
+kind. With no installed face, the result is the standard face (`Font::styled`), not embedded.
+
+The font folders searched are the ones listed in `GRIDCRAFT_FONT_DIRS` (separated like `PATH`),
+then the system folders. They are indexed once per process; at most 32 faces are loaded.
+
+The tests that draw with installed faces read them from the folder `GRIDCRAFT_TEST_FONTS_DIR`
+names (for example one holding Inter and Dubai) and return early without it.

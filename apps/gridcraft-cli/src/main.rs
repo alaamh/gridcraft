@@ -904,7 +904,12 @@ mod tests {
         save(&s, &input);
         convert(&[arg(&input), arg(&output), "--all-sheets".into()]).unwrap();
         let pdf = String::from_utf8_lossy(&std::fs::read(&output).unwrap()).into_owned();
-        assert!(pdf.contains("(first sheet)") && pdf.contains("(second sheet)"), "both sheets are in the PDF");
+        // Set in a standard font, or embedded in an installed face, whose text is its ActualText.
+        let drawn = |text: &str| {
+            pdf.contains(&format!("({text})"))
+                || pdf.contains(&format!("<FEFF{}>", text.encode_utf16().map(|u| format!("{u:04X}")).collect::<String>()))
+        };
+        assert!(drawn("first sheet") && drawn("second sheet"), "both sheets are in the PDF");
         // The two ways of choosing sheets do not mix.
         assert!(convert(&[arg(&input), arg(&output), "--all-sheets".into(), "--sheet".into(), "Summary".into()]).is_err());
         std::fs::remove_dir_all(dir).unwrap();
