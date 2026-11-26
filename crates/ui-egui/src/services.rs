@@ -7,6 +7,9 @@ type Download = Box<dyn Fn(&str, &[u8])>;
 type PrintPdf = Box<dyn Fn(&[u8])>;
 
 /// Host services the platform shell provides (file pickers, opening URLs).
+/// Told whether a file from the inbox opened (see [`Services::on_opened`]).
+pub type OnOpened = Box<dyn Fn(&str, Result<(), &str>)>;
+
 #[derive(Default)]
 pub struct Services {
     /// Desktop: discover configured printers on a worker.
@@ -41,6 +44,11 @@ pub struct Services {
     pub open_async: Option<Box<dyn Fn()>>,
     /// Files delivered asynchronously (name, bytes), opened on the next frame.
     pub inbox: Option<Inbox>,
+    /// Web: told, for each file from the inbox (a host's open, a pick, a drop), whether it
+    /// opened: `Ok` once it is the workbook shown, `Err(why)` when it did not (a password it
+    /// waits for included) and what was shown before stays, so a host page can say "could not
+    /// open".
+    pub on_opened: Option<OnOpened>,
     /// Web: hand PDF bytes to the browser's print flow directly (no download,
     /// no intermediate file) — opens the system print dialog on that PDF.
     pub print: Option<PrintPdf>,
