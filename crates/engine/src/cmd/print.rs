@@ -107,6 +107,16 @@ use objects::draw_objects;
 #[cfg(test)]
 use text::{center_across_width, wrap_lines};
 
+/// The PDF font for a workbook font family: its installed face, or an installed stand-in,
+/// embedded ([`Font::named`]); the standard face of its kind when none is installed.
+///
+/// This crate's own tests read the drawn text back from the content streams as standard-font
+/// strings, so they print in the standard faces whatever fonts the machine has; the installed
+/// faces are tested in gridcraft-pdf and, end to end, in the CLI's `pdf_fonts` tests.
+fn text_font(name: &str, bold: bool, italic: bool) -> Font {
+    if cfg!(test) { Font::styled(Font::family_for(name), bold, italic) } else { Font::named(name, bold, italic) }
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(

@@ -6,6 +6,8 @@
 //!   font with the `UniGB-UTF16-H` CMap instead of being replaced by `?`. Symbol uses its own
 //!   built-in encoding ([`symbol_code`]), for Greek letters and mathematical operators.
 //! - Arabic is shaped and set in embedded Type3 subsets, with exact shaped advances.
+//! - A workbook's font family, or an installed stand-in for it ([`Font::named`]), is shaped and
+//!   embedded the same way, for Latin and every other script the face draws.
 //! - Vector drawing: rectangles, lines (solid or dashed), polygons, circles (Bézier), clipping.
 //! - RGBA images as RGB image XObjects with a soft mask for alpha (run-length encoded).
 //! - Coordinates are points with a **top-left origin** (y grows down); text `y` is the baseline.
@@ -15,9 +17,11 @@
 #![forbid(unsafe_code)]
 
 mod arabic;
+mod faces;
 mod metrics;
 mod symbol;
 
+pub use faces::FaceId;
 pub use symbol::{symbol_code, symbol_width};
 
 /// Paragraph base direction. Context follows spreadsheet reading order: the first
@@ -130,6 +134,9 @@ pub enum Font {
     CourierBoldOblique,
     /// Greek letters and mathematical symbols, in the font's own encoding.
     Symbol,
+    /// An installed face ([`Font::named`]), embedded as outlines. Characters it lacks are set in
+    /// the standard face of the same kind, weight and slant ([`Font::standard`]).
+    Installed(FaceId),
 }
 
 /// How many fonts a document can use.
@@ -163,8 +170,8 @@ impl Font {
 
     /// PostScript base font name.
     pub fn base_name(self) -> &'static str {
-        match self {
-            Font::Helvetica => "Helvetica",
+        match self.standard() {
+            Font::Helvetica | Font::Installed(_) => "Helvetica",
             Font::HelveticaBold => "Helvetica-Bold",
             Font::HelveticaOblique => "Helvetica-Oblique",
             Font::HelveticaBoldOblique => "Helvetica-BoldOblique",
@@ -181,7 +188,25 @@ impl Font {
     }
 
     fn index(self) -> usize {
-        Font::ALL.iter().position(|f| *f == self).unwrap_or(0)
+        let standard = self.standard();
+        Font::ALL.iter().position(|f| *f == standard).unwrap_or(0)
+    }
+
+    /// The standard face this font is, or stands in for when it is an installed face.
+    pub fn standard(self) -> Font {
+        match self {
+            Font::Installed(id) => faces::get(id).map_or(Font::Helvetica, |installed| installed.fallback),
+            standard => standard,
+        }
+    }
+
+    /// The font for a workbook's font family: the installed face of that family, else an
+    /// installed face of the same kind (a face drawn to the same widths first), embedded in the
+    /// PDF; else the standard face of that kind ([`Font::styled`]), which is not embedded.
+    pub fn named(name: &str, bold: bool, italic: bool) -> Font {
+        let standard = Font::styled(Font::family_for(name), bold, italic);
+        let name = if name.trim().is_empty() { "Calibri" } else { name };
+        faces::resolve(name, bold, italic).map_or(standard, Font::Installed)
     }
 
     /// The face of `family` with the given weight and slant.
@@ -220,7 +245,7 @@ impl Font {
     /// Whether this font can show `c` by itself (in its own encoding; for the text faces,
     /// without the CID fallback).
     pub fn can_encode(self, c: char) -> bool {
-        match self {
+        match self.standard() {
             Font::Symbol => symbol_code(c).is_some(),
             _ => c == '?' || win_ansi(c) != b'?',
         }
@@ -228,10 +253,11 @@ impl Font {
 
     /// Advance width of a character in 1/1000 em.
     pub fn char_width(self, c: char) -> u16 {
-        if self == Font::Symbol {
+        let font = self.standard();
+        if font == Font::Symbol {
             return symbol_code(c).and_then(symbol_width).unwrap_or(500);
         }
-        let table: Option<&[u16; 95]> = match self {
+        let table: Option<&[u16; 95]> = match font {
             Font::Helvetica | Font::HelveticaOblique => Some(&metrics::HELVETICA),
             Font::HelveticaBold | Font::HelveticaBoldOblique => Some(&metrics::HELVETICA_BOLD),
             Font::TimesRoman | Font::TimesItalic => Some(&metrics::TIMES),
@@ -251,7 +277,7 @@ impl Font {
         }
         match c {
             '—' | '…' | '‰' | '™' => 1000,
-            _ => metrics::fold(c).and_then(ascii).unwrap_or(match self {
+            _ => metrics::fold(c).and_then(ascii).unwrap_or(match font {
                 Font::TimesRoman | Font::TimesItalic | Font::TimesBold | Font::TimesBoldItalic => 500,
                 _ => 556,
             }),
@@ -845,14 +871,16 @@ impl Page {
         if self.saved.len() >= MAX_SAVE_DEPTH {
             return;
         }
-        let body = match self.arabic.text(font, text, size, direction) {
-            Ok(body) => body,
+        let (body, standard) = match self.arabic.text(font, text, size, direction) {
+            Ok(shaped) => shaped,
             Err(error) => {
                 self.error.get_or_insert(error);
                 return;
             }
         };
-        for slot in [Some(font.index()), self.arabic.uses_cid.then_some(CID_FONT)].into_iter().flatten() {
+        // A page declares only the fonts its runs use: text wholly in an embedded face names no
+        // standard font.
+        for slot in [standard.then_some(font.index()), self.arabic.uses_cid.then_some(CID_FONT)].into_iter().flatten() {
             if let Some(f) = self.fonts.get_mut(slot) {
                 *f = true;
             }
