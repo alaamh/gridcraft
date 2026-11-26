@@ -4,7 +4,8 @@
 //! The font folders are indexed once (family names, weight, slant; no outlines are kept), and a
 //! face is loaded the first time a family, weight and slant is asked for. Loaded faces live for
 //! the rest of the process; at most [`MAX_FACES`] are kept, after which text falls back to the
-//! standard fonts, so a hostile workbook naming thousands of families costs bounded memory.
+//! standard fonts, and at most [`MAX_CHOSEN`] family choices are remembered, so a hostile workbook
+//! naming thousands of families costs bounded memory.
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -18,6 +19,10 @@ use crate::{Error, Family, Font, arabic::Face};
 
 /// Most faces loaded in one process.
 pub(crate) const MAX_FACES: usize = 32;
+
+/// Most (family, bold, italic) choices remembered in one process (RVW-751): past it a family not
+/// seen before is drawn in the standard fonts, so the table stays bounded whatever a workbook names.
+pub(crate) const MAX_CHOSEN: usize = 256;
 
 /// A face [`Font::named`] resolved, by its place in the process's face table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -93,8 +98,16 @@ fn stand_ins(family: &str) -> Vec<&'static str> {
 pub(crate) fn resolve(family: &str, bold: bool, italic: bool) -> Option<FaceId> {
     let family = normalize(family);
     let key = (family, bold, italic);
-    if let Some(known) = lock().chosen.get(&key) {
-        return *known;
+    {
+        let registry = lock();
+        if let Some(known) = registry.chosen.get(&key) {
+            return *known;
+        }
+        // A new family past the bound is drawn in the standard fonts, not remembered (RVW-751);
+        // with every face slot taken nothing could be loaded, so no file is read either.
+        if registry.full() {
+            return None;
+        }
     }
     let found =
         choose(index(), &key.0, bold, italic).and_then(|entry| load(entry, Font::styled(Font::family_for(&key.0), bold, italic), bold, italic));
@@ -104,8 +117,22 @@ pub(crate) fn resolve(family: &str, bold: bool, italic: bool) -> Option<FaceId> 
         return *known;
     }
     let id = found.and_then(|installed| push(&mut registry, installed));
-    registry.chosen.insert(key, id);
+    registry.remember(key, id);
     id
+}
+
+impl Registry {
+    /// No new family can be chosen: the choice table or the face table is at its bound.
+    fn full(&self) -> bool {
+        self.chosen.len() >= MAX_CHOSEN || self.faces.len() >= MAX_FACES
+    }
+
+    /// Remembers a choice while the table is under [`MAX_CHOSEN`].
+    fn remember(&mut self, key: (String, bool, bool), id: Option<FaceId>) {
+        if self.chosen.len() < MAX_CHOSEN {
+            self.chosen.insert(key, id);
+        }
+    }
 }
 
 /// Resolves `family` in the given folders only, bypassing the process index and its cache.
@@ -236,6 +263,19 @@ pub(crate) fn missing() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_workbook_naming_many_families_keeps_a_bounded_choice_table() {
+        let mut registry = Registry::default();
+        for n in 0..MAX_CHOSEN + 64 {
+            if !registry.full() {
+                registry.remember((format!("hostile family {n}"), n % 2 == 0, false), None);
+            }
+            registry.remember((format!("hostile family {n}"), true, true), None);
+        }
+        assert_eq!(registry.chosen.len(), MAX_CHOSEN);
+        assert!(registry.full(), "a new family past the bound is not chosen");
+    }
 
     fn entry(name: &str, weight: f32, italic: bool) -> Entry {
         Entry { path: PathBuf::from(name), families: vec![normalize(name)], weight, italic, variable: false, condensed: false }
