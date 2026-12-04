@@ -372,6 +372,92 @@ fn kinds() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn kind_names_are_the_documented_ones() {
+    let names: Vec<&str> = [
+        FormatKind::General,
+        FormatKind::Number,
+        FormatKind::Currency,
+        FormatKind::Accounting,
+        FormatKind::Date,
+        FormatKind::Time,
+        FormatKind::Percentage,
+        FormatKind::Fraction,
+        FormatKind::Scientific,
+        FormatKind::Text,
+        FormatKind::Special,
+        FormatKind::Custom,
+    ]
+    .into_iter()
+    .map(FormatKind::name)
+    .collect();
+    assert_eq!(
+        names,
+        ["general", "number", "currency", "accounting", "date", "time", "percentage", "fraction", "scientific", "text", "special", "custom"]
+    );
+    let temporal: Vec<&str> = [Temporal::Date, Temporal::Time, Temporal::DateTime, Temporal::Duration].into_iter().map(Temporal::name).collect();
+    assert_eq!(temporal, ["date", "time", "datetime", "duration"]);
+}
+
+#[test]
+fn temporal_follows_the_section_that_shows_the_value() {
+    let of = |code: &str, n: f64| NumberFormat::parse(code).temporal(n);
+    // Built-in codes 14, 15, 18, 21, 22, 45, 46 and 47.
+    assert_eq!(of("m/d/yyyy", 45306.0), Some(Temporal::Date));
+    assert_eq!(of("d-mmm-yy", 45306.0), Some(Temporal::Date));
+    assert_eq!(of("h:mm AM/PM", 0.5), Some(Temporal::Time));
+    assert_eq!(of("h:mm:ss", 0.5), Some(Temporal::Time));
+    assert_eq!(of("m/d/yyyy h:mm", 45306.5), Some(Temporal::DateTime));
+    assert_eq!(of("mm:ss", 0.01), Some(Temporal::Time));
+    assert_eq!(of("[h]:mm:ss", 1.5), Some(Temporal::Duration));
+    assert_eq!(of("mmss.0", 0.01), Some(Temporal::Time));
+    // Custom date and duration codes, with literals, locale tags and colours.
+    assert_eq!(of("\"Due \"dd mmm yyyy", 45306.0), Some(Temporal::Date));
+    assert_eq!(of("[$-409]dddd, mmmm d, yyyy", 45306.0), Some(Temporal::Date));
+    assert_eq!(of("yyyy-mm-dd\"T\"hh:mm:ss", 45306.25), Some(Temporal::DateTime));
+    assert_eq!(of("[Blue][mm]:ss", 0.1), Some(Temporal::Duration));
+    // The section that formats the value decides: here a negative number is a duration.
+    assert_eq!(of("0.00;[h]:mm", 1.0), None);
+    assert_eq!(of("0.00;[h]:mm", -1.0), Some(Temporal::Duration));
+    // Numbers, percentages, currency, text and General are not dates.
+    for code in
+        ["General", "0.00", "0%", "0.00%", "\"$\"#,##0.00_);[Red]\\(\"$\"#,##0.00\\)", "[$AED] #,##0.00", "# ?/?", "0.00E+00", "@", "\"hello\""]
+    {
+        assert_eq!(of(code, 45306.0), None, "{code}");
+    }
+}
+
+#[test]
+fn iso_text_in_the_1900_and_1904_systems() {
+    const S1904: DateSystem = DateSystem::D1904;
+    // 15 January 2024 is serial 45306 in the 1900 system and 43844 (1462 fewer) in the 1904 one.
+    assert_eq!(Temporal::Date.iso_text(45306.0, S).as_deref(), Some("2024-01-15"));
+    assert_eq!(Temporal::Date.iso_text(43844.0, S1904).as_deref(), Some("2024-01-15"));
+    assert_eq!(Temporal::Date.iso_text(45306.0, S1904).as_deref(), Some("2028-01-16"));
+    assert_eq!(Temporal::DateTime.iso_text(45306.5625, S).as_deref(), Some("2024-01-15T13:30:00"));
+    assert_eq!(Temporal::DateTime.iso_text(43844.5625, S1904).as_deref(), Some("2024-01-15T13:30:00"));
+    // A time of day drops the day, as the format does.
+    assert_eq!(Temporal::Time.iso_text(0.5625, S).as_deref(), Some("13:30:00"));
+    assert_eq!(Temporal::Time.iso_text(45306.5625, S).as_deref(), Some("13:30:00"));
+    assert_eq!(Temporal::Time.iso_text(0.5 + 1.25 / 86400.0, S).as_deref(), Some("12:00:01.250"));
+    // Excel's 1900 calendar: the day 1900 did not have, and day 0.
+    assert_eq!(Temporal::Date.iso_text(60.0, S).as_deref(), Some("1900-02-29"));
+    assert_eq!(Temporal::Date.iso_text(61.0, S).as_deref(), Some("1900-03-01"));
+    assert_eq!(Temporal::Date.iso_text(0.0, S).as_deref(), Some("1900-01-00"));
+    assert_eq!(Temporal::Date.iso_text(0.0, S1904).as_deref(), Some("1904-01-01"));
+    // Outside the calendar: no text.
+    assert_eq!(Temporal::Date.iso_text(-1.0, S), None);
+    assert_eq!(Temporal::Date.iso_text(2958466.0, S), None);
+    assert_eq!(Temporal::Date.iso_text(f64::NAN, S), None);
+    // Durations count every hour, and do not depend on the date system.
+    assert_eq!(Temporal::Duration.iso_text(26.0 / 24.0, S).as_deref(), Some("PT26H0M0S"));
+    assert_eq!(Temporal::Duration.iso_text(26.0 / 24.0, S1904).as_deref(), Some("PT26H0M0S"));
+    assert_eq!(Temporal::Duration.iso_text(1.5 / 86400.0, S).as_deref(), Some("PT0H0M1.500S"));
+    assert_eq!(Temporal::Duration.iso_text(-0.75, S1904).as_deref(), Some("-PT18H0M0S"));
+    assert_eq!(Temporal::Duration.iso_text(0.0, S).as_deref(), Some("PT0H0M0S"));
+    assert_eq!(Temporal::Duration.iso_text(1e9, S), None);
+}
+
+#[test]
 fn builtin_codes_render() {
     // Built-in ids 5, 12 and 47 (the id tables live with the file formats, in gridcraft-xlsx).
     assert_eq!(f("\"$\"#,##0_);\\(\"$\"#,##0\\)", -1234.0), "($1,234)");

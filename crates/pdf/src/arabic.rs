@@ -30,6 +30,13 @@ pub(crate) enum Shaping {
 }
 
 pub(crate) fn shaping(font: Font, text: &str) -> Shaping {
+    if let Font::Installed(id) = font {
+        // Text too long for one shaped line keeps the standard font, as it always did.
+        let Some(installed) = crate::faces::get(id).filter(|_| text.len() <= MAX_TEXT_BYTES) else { return Shaping::Plain };
+        if installed.has_arabic || !needed(text) {
+            return Shaping::Shaped;
+        }
+    }
     if font == Font::Symbol || !needed(text) {
         return Shaping::Plain;
     }
@@ -49,14 +56,14 @@ pub(crate) fn needed(text: &str) -> bool {
 
 fn bold(font: Font) -> bool {
     matches!(
-        font,
+        font.standard(),
         Font::HelveticaBold | Font::HelveticaBoldOblique | Font::TimesBold | Font::TimesBoldItalic | Font::CourierBold | Font::CourierBoldOblique
     )
 }
 
 fn italic(font: Font) -> bool {
     matches!(
-        font,
+        font.standard(),
         Font::HelveticaOblique
             | Font::HelveticaBoldOblique
             | Font::TimesItalic
@@ -66,25 +73,34 @@ fn italic(font: Font) -> bool {
     )
 }
 
-struct Face {
+pub(crate) struct Face {
     bytes: Cow<'static, [u8]>,
     data: ShaperData,
     instance: ShaperInstance,
-    synthetic_bold: bool,
+    /// Drawn heavier by stroking its outlines: a bold request no bold face serves.
+    pub(crate) synthetic_bold: bool,
+    /// Slanted when drawn: an italic request an upright installed face serves.
+    pub(crate) synthetic_italic: bool,
 }
 
 impl Face {
     fn new(bytes: Cow<'static, [u8]>, bold: bool) -> Result<Self, Error> {
-        let font = FontRef::from_index(&bytes, 0).map_err(|e| Error(format!("Invalid Arabic PDF font: {e}")))?;
-        if !"العربية١٢٣".chars().all(|ch| font.charmap().map(ch).is_some()) {
+        let face = Self::parse(bytes, bold)?;
+        if !"العربية١٢٣".chars().all(|ch| face.font().is_ok_and(|font| font.charmap().map(ch).is_some())) {
             return Err(Error("The PDF font lacks Arabic glyphs".into()));
         }
-        let data = ShaperData::new(&font);
-        let instance = ShaperInstance::from_variations(&font, [("wght", if bold { 700.0 } else { 400.0 })]);
-        Ok(Self { bytes, data, instance, synthetic_bold: false })
+        Ok(face)
     }
 
-    fn font(&self) -> Result<FontRef<'_>, Error> {
+    /// Any face, whatever script it draws, at the weight asked for when it has a weight axis.
+    pub(crate) fn parse(bytes: Cow<'static, [u8]>, bold: bool) -> Result<Self, Error> {
+        let font = FontRef::from_index(&bytes, 0).map_err(|e| Error(format!("Invalid PDF font: {e}")))?;
+        let data = ShaperData::new(&font);
+        let instance = ShaperInstance::from_variations(&font, [("wght", if bold { 700.0 } else { 400.0 })]);
+        Ok(Self { bytes, data, instance, synthetic_bold: false, synthetic_italic: false })
+    }
+
+    pub(crate) fn font(&self) -> Result<FontRef<'_>, Error> {
         FontRef::from_index(&self.bytes, 0).map_err(|e| Error(format!("Invalid Arabic PDF font: {e}")))
     }
 }
@@ -103,10 +119,6 @@ fn face(is_bold: bool) -> Result<Option<&'static Face>, Error> {
     cache.get_or_init(|| find_face(ARABIC_FONTS, &system_font_dirs(), is_bold)).as_ref().map(Option::as_ref).map_err(Error::clone)
 }
 
-fn loaded_face(font: Font) -> Result<&'static Face, Error> {
-    face(bold(font))?.ok_or_else(|| Error("Arabic PDF export needs Noto Sans Arabic".into()))
-}
-
 fn bundled_match(fonts: &[(&str, &'static [u8])], is_bold: bool) -> Option<&'static [u8]> {
     fonts
         .iter()
@@ -115,21 +127,26 @@ fn bundled_match(fonts: &[(&str, &'static [u8])], is_bold: bool) -> Option<&'sta
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn system_font_dirs() -> Vec<std::path::PathBuf> {
+pub(crate) fn system_font_dirs() -> Vec<std::path::PathBuf> {
     use std::path::PathBuf;
-    let mut dirs: Vec<PathBuf> = [
-        "/usr/share/fonts/noto",
-        "/usr/share/fonts/google-noto-vf",
-        "/usr/share/fonts/truetype/noto",
-        "/usr/share/fonts/TTF",
-        "/usr/local/share/fonts",
-        "/usr/local/share/fonts/noto",
-        "/usr/local/share/fonts/TTF",
-        "/Library/Fonts",
-    ]
-    .into_iter()
-    .map(Into::into)
-    .collect();
+    // Folders a deployment names first (`GRIDCRAFT_FONT_DIRS`, separated like `PATH`).
+    let mut dirs: Vec<PathBuf> = std::env::var_os("GRIDCRAFT_FONT_DIRS").map(|list| std::env::split_paths(&list).collect()).unwrap_or_default();
+    dirs.extend(
+        [
+            "/usr/share/fonts/noto",
+            "/usr/share/fonts/google-noto-vf",
+            "/usr/share/fonts/truetype/noto",
+            "/usr/share/fonts/TTF",
+            "/usr/local/share/fonts",
+            "/usr/local/share/fonts/noto",
+            "/usr/local/share/fonts/TTF",
+            "/Library/Fonts",
+            // Last: every other installed face, by the folder scan in `installed_face`.
+            "/usr/share/fonts",
+        ]
+        .into_iter()
+        .map(PathBuf::from),
+    );
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let home = PathBuf::from(home);
         dirs.extend([home.join(".local/share/fonts"), home.join(".fonts"), home.join("Library/Fonts")]);
@@ -144,7 +161,7 @@ fn system_font_dirs() -> Vec<std::path::PathBuf> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn system_font_dirs() -> Vec<std::path::PathBuf> {
+pub(crate) fn system_font_dirs() -> Vec<std::path::PathBuf> {
     Vec::new()
 }
 
@@ -178,7 +195,88 @@ fn find_face(bundled: &[(&str, &'static [u8])], dirs: &[std::path::PathBuf], is_
         face.synthetic_bold = needs_synthetic_bold(name, bytes, is_bold);
         return Ok(Some(face));
     }
-    Ok(None)
+    installed_face(dirs, is_bold)
+}
+
+/// Font folders are walked this deep (`/usr/share/fonts/<package>/<file>` is two levels).
+const MAX_FONT_DEPTH: usize = 3;
+/// At most this many font files are opened in one search, so a huge folder costs bounded time.
+pub(crate) const MAX_FONT_FILES: usize = 4096;
+
+/// Any installed face that draws Arabic, whatever its file is called: a deployment that ships
+/// its own Arabic typeface (for example a brand font in `/usr/share/fonts/<brand>/`) gets its
+/// Arabic drawn in that face instead of as empty boxes. Folders are read in order, file names
+/// sorted, so the choice is the same on every run. For bold the heaviest face up to 900 that
+/// is at least 600 wins, else a variable face, else the regular face emboldened; for regular,
+/// the upright face nearest 400. Files that cannot be read or parsed are skipped.
+fn installed_face(dirs: &[std::path::PathBuf], is_bold: bool) -> Result<Option<Face>, Error> {
+    let mut files = Vec::new();
+    for dir in dirs {
+        collect_font_files(dir, 0, &mut files);
+        if files.len() >= MAX_FONT_FILES {
+            break;
+        }
+    }
+    files.truncate(MAX_FONT_FILES);
+    // (score, emboldened, bytes): the lower score is better.
+    let mut best: Option<(u32, bool, Vec<u8>)> = None;
+    for path in files {
+        let Some(bytes) = read_font_file(&path) else { continue };
+        let Ok(font) = FontRef::from_index(&bytes, 0) else { continue };
+        if !"العربية".chars().all(|ch| font.charmap().map(ch).is_some()) {
+            continue;
+        }
+        let attributes = font.attributes();
+        let weight = attributes.weight.value();
+        let variable = font.axes().iter().any(|axis| axis.tag() == skrifa::raw::types::Tag::new(b"wght"));
+        let italic = attributes.style != skrifa::attribute::Style::Normal;
+        let target = if is_bold { 700.0 } else { 400.0 };
+        let mut score = if variable { 0 } else { (weight - target).abs().min(1000.0) as u32 };
+        let emboldened = is_bold && !variable && weight < 600.0;
+        if emboldened {
+            // Usable only emboldened: after every real bold face.
+            score += 10_000;
+        }
+        if italic {
+            score += 20_000;
+        }
+        if best.as_ref().is_none_or(|(b, _, _)| score < *b) {
+            best = Some((score, emboldened, bytes));
+        }
+    }
+    let Some((_, emboldened, bytes)) = best else { return Ok(None) };
+    let mut face = Face::new(Cow::Owned(bytes), is_bold)?;
+    face.synthetic_bold = emboldened;
+    Ok(Some(face))
+}
+
+/// `.ttf` and `.otf` files under `dir`, sorted by name within each folder, to `MAX_FONT_DEPTH`.
+pub(crate) fn collect_font_files(dir: &std::path::Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
+    if depth > MAX_FONT_DEPTH || out.len() >= MAX_FONT_FILES {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut paths: Vec<std::path::PathBuf> = entries.filter_map(|entry| entry.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for path in paths {
+        if out.len() >= MAX_FONT_FILES {
+            return;
+        }
+        if path.is_dir() {
+            collect_font_files(&path, depth + 1, out);
+        } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf")) {
+            out.push(path);
+        }
+    }
+}
+
+/// A font file's bytes, `None` when it cannot be read or is over 64 MiB.
+pub(crate) fn read_font_file(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take((64 << 20) + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= 64 << 20).then_some(bytes)
 }
 
 /// The bundled face to use when no face matches the requested weight: regular text never borrows a bold face.
@@ -195,9 +293,51 @@ fn has_weight_axis(bytes: &[u8]) -> bool {
     FontRef::from_index(bytes, 0).is_ok_and(|font| font.axes().iter().any(|axis| axis.tag() == skrifa::raw::types::Tag::new(b"wght")))
 }
 
+/// The face a glyph is drawn from: the Arabic face of a weight, or an installed text face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum FaceKey {
+    Arabic { bold: bool },
+    Installed(crate::faces::FaceId),
+}
+
+impl FaceKey {
+    fn face(self) -> Result<&'static Face, Error> {
+        match self {
+            Self::Arabic { bold } => face(bold)?.ok_or_else(|| Error("Arabic PDF export needs Noto Sans Arabic".into())),
+            Self::Installed(id) => crate::faces::get(id).map(|installed| &installed.face).ok_or_else(crate::faces::missing),
+        }
+    }
+
+    /// Whether glyphs of this face are slanted when drawn for `font`.
+    fn slanted(self, font: Font) -> bool {
+        match self {
+            Self::Arabic { .. } => italic(font),
+            Self::Installed(_) => self.face().is_ok_and(|face| face.synthetic_italic),
+        }
+    }
+}
+
+/// The faces `text` set in `font` is drawn from, in the order each character tries them: an
+/// installed face first, then (for Arabic it lacks) the Arabic face of the same weight.
+fn faces_for(font: Font, text: &str) -> Result<Vec<FaceKey>, Error> {
+    let arabic = FaceKey::Arabic { bold: bold(font) };
+    let mut keys = Vec::with_capacity(2);
+    if let Font::Installed(id) = font {
+        let installed = crate::faces::get(id).ok_or_else(crate::faces::missing)?;
+        keys.push(FaceKey::Installed(id));
+        if installed.has_arabic || !needed(text) {
+            return Ok(keys);
+        }
+    }
+    arabic.face()?;
+    keys.push(arabic);
+    Ok(keys)
+}
+
 #[derive(Debug)]
 pub(crate) enum Item {
     Glyph {
+        face: FaceKey,
         id: u32,
         x: f32,
         y: f32,
@@ -229,14 +369,23 @@ pub(crate) fn layout(font: Font, text: &str, direction: TextDirection) -> Result
         return Err(Error("Arabic PDF text exceeds the 128 KiB per-line limit".into()));
     }
     let direction = if direction == TextDirection::Context { direction.resolve(text) } else { direction };
-    let face = loaded_face(font)?;
-    let raw = face.font()?;
-    let shaper = face.data.shaper(&raw).instance(Some(&face.instance)).build();
-    let units = shaper.units_per_em();
-    if units <= 0 {
-        return Err(Error("Arabic PDF font has invalid units per em".into()));
+    let keys = faces_for(font, text)?;
+    let mut fonts = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let face = key.face()?;
+        fonts.push((face, face.font()?));
     }
-    let scale = 1000.0 / units as f32;
+    let mut shapers = Vec::with_capacity(fonts.len());
+    for (face, raw) in &fonts {
+        let shaper = face.data.shaper(raw).instance(Some(&face.instance)).build();
+        let units = shaper.units_per_em();
+        if units <= 0 {
+            return Err(Error("PDF font has invalid units per em".into()));
+        }
+        shapers.push((shaper, 1000.0 / units as f32));
+    }
+    // The face index each character is drawn from; `None` is the standard (or CID) font.
+    let pick = |ch: char| fonts.iter().position(|(_, raw)| raw.charmap().map(ch).is_some());
     let single_line: String = text.chars().map(|ch| if is_paragraph_break(ch) { ' ' } else { ch }).collect();
     let text = single_line.as_str();
     let bidi = BidiInfo::new(text, direction.level());
@@ -246,24 +395,24 @@ pub(crate) fn layout(font: Font, text: &str, direction: TextDirection) -> Result
         for run in runs {
             let rtl = levels.get(run.start).is_some_and(|level| level.is_rtl());
             let run_text = text.get(run.clone()).ok_or_else(|| Error("Invalid PDF text boundary".into()))?;
-            let mut spans = Vec::new();
+            let mut spans: Vec<(std::ops::Range<usize>, Option<usize>)> = Vec::new();
             let mut start = 0;
-            let mut embedded = None;
+            let mut current: Option<Option<usize>> = None;
             for (i, ch) in run_text.char_indices() {
-                let supported = embeddable(raw.charmap().map(ch).is_some(), ch);
-                if embedded.is_some_and(|v| v != supported) {
-                    spans.push((start..i, embedded.unwrap_or(false)));
+                let choice = embedded_face(pick(ch), current.flatten(), ch);
+                if current.is_some_and(|c| c != choice) {
+                    spans.push((start..i, current.flatten()));
                     start = i;
                 }
-                embedded = Some(supported);
+                current = Some(choice);
             }
-            spans.push((start..run_text.len(), embedded.unwrap_or(false)));
+            spans.push((start..run_text.len(), current.flatten()));
             if rtl {
                 spans.reverse();
             }
-            for (span, embedded) in spans {
+            for (span, face_index) in spans {
                 let part = run_text.get(span.clone()).ok_or_else(|| Error("Invalid PDF text boundary".into()))?;
-                if !embedded {
+                let (Some(face_index), Some(key)) = (face_index, face_index.and_then(|i| keys.get(i).copied())) else {
                     let part = part.chars().map(|ch| if is_line_break(ch) { ' ' } else { ch });
                     let part: Vec<char> = if rtl { part.rev().map(mirror_ansi).collect() } else { part.collect() };
                     for run in part.chunk_by(|a, b| run_kind(*a) == run_kind(*b)) {
@@ -276,7 +425,8 @@ pub(crate) fn layout(font: Font, text: &str, direction: TextDirection) -> Result
                         });
                     }
                     continue;
-                }
+                };
+                let Some((shaper, scale)) = shapers.get(face_index) else { return Err(crate::faces::missing()) };
                 let mut buffer = UnicodeBuffer::new();
                 buffer.push_str(part);
                 buffer.set_pre_context(run_text.get(..span.start).unwrap_or_default());
@@ -295,7 +445,7 @@ pub(crate) fn layout(font: Font, text: &str, direction: TextDirection) -> Result
                 let mut previous_cluster = None;
                 for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
                     if info.glyph_id == 0 {
-                        return Err(Error("The Arabic PDF font produced a missing glyph".into()));
+                        return Err(Error("The PDF font produced a missing glyph".into()));
                     }
                     let cluster = info.cluster as usize;
                     let source = if previous_cluster == Some(cluster) {
@@ -307,6 +457,7 @@ pub(crate) fn layout(font: Font, text: &str, direction: TextDirection) -> Result
                     };
                     previous_cluster = Some(cluster);
                     layout.items.push(Item::Glyph {
+                        face: key,
                         id: info.glyph_id,
                         x: layout.width + pos.x_offset as f32 * scale,
                         y: pos.y_offset as f32 * scale,
@@ -322,23 +473,23 @@ pub(crate) fn layout(font: Font, text: &str, direction: TextDirection) -> Result
 
 pub(crate) fn vertical_extents(font: Font, text: &str, direction: TextDirection) -> Result<(f32, f32), Error> {
     let layout = layout(font, text, direction)?;
-    let face = loaded_face(font)?;
-    let raw = face.font()?;
-    let metrics = raw.glyph_metrics(Size::new(1000.0), skrifa::instance::LocationRef::new(face.instance.coords()));
     let (mut ascent, mut descent) = (0.0_f32, 0.0_f32);
     for item in layout.items {
         match item {
-            Item::Glyph { id, y, .. } => {
-                let (bottom, top) = if let Some(bounds) = metrics.bounds(id.into()) {
+            Item::Glyph { face: key, id, y, .. } => {
+                let face = key.face()?;
+                let raw = face.font()?;
+                let location = skrifa::instance::LocationRef::new(face.instance.coords());
+                let (bottom, top) = if let Some(bounds) = raw.glyph_metrics(Size::new(1000.0), location).bounds(id.into()) {
                     (bounds.y_min, bounds.y_max)
                 } else {
-                    let glyph = raw.outline_glyphs().get(id.into()).ok_or_else(|| Error("Missing Arabic PDF glyph outline".into()))?;
+                    let glyph = raw.outline_glyphs().get(id.into()).ok_or_else(|| Error("Missing PDF glyph outline".into()))?;
                     let mut pen = Pen::default();
                     glyph
-                        .draw(DrawSettings::unhinted(Size::new(1000.0), skrifa::instance::LocationRef::new(face.instance.coords())), &mut pen)
-                        .map_err(|e| Error(format!("Cannot measure Arabic PDF glyph: {e}")))?;
+                        .draw(DrawSettings::unhinted(Size::new(1000.0), location), &mut pen)
+                        .map_err(|e| Error(format!("Cannot measure PDF glyph: {e}")))?;
                     if pen.full {
-                        return Err(Error("Arabic PDF glyph exceeds the outline size limit".into()));
+                        return Err(Error("PDF glyph exceeds the outline size limit".into()));
                     }
                     (pen.bounds[1], pen.bounds[3])
                 };
@@ -403,10 +554,17 @@ fn mirror_ansi(ch: char) -> char {
     }
 }
 
-/// Whether a character is drawn from the embedded Arabic face. Line breaks never are, so the
-/// fallback path draws them as spaces even when the face maps them.
-fn embeddable(mapped: bool, ch: char) -> bool {
-    (mapped || is_control(ch)) && !is_line_break(ch)
+/// The face a character is drawn from: `found`, the first face that maps it, or for a bidi
+/// control the face of the span it is in (`current`). Line breaks never are, so the fallback
+/// path draws them as spaces even when a face maps them.
+fn embedded_face(found: Option<usize>, current: Option<usize>, ch: char) -> Option<usize> {
+    if is_line_break(ch) {
+        None
+    } else if is_control(ch) {
+        Some(current.unwrap_or(0))
+    } else {
+        found
+    }
 }
 
 fn is_line_break(ch: char) -> bool {
@@ -425,7 +583,7 @@ fn is_control(ch: char) -> bool {
 
 #[derive(Default)]
 pub(crate) struct Subset {
-    keys: BTreeMap<(u32, bool, bool, String), usize>,
+    keys: BTreeMap<(FaceKey, u32, bool, String), usize>,
     glyphs: Vec<Glyph>,
     bytes: usize,
     /// Some text on the page set a run in the CJK CID font, so the page must declare it.
@@ -452,21 +610,22 @@ fn glyph_procedure(glyph: &Glyph) -> String {
 }
 
 impl Subset {
-    fn insert(&mut self, font: Font, id: u32, source: String) -> Result<usize, Error> {
-        let key = (id, bold(font), italic(font), source.clone());
+    fn insert(&mut self, font: Font, face_key: FaceKey, id: u32, source: String) -> Result<usize, Error> {
+        let slanted = face_key.slanted(font);
+        let key = (face_key, id, slanted, source.clone());
         if let Some(index) = self.keys.get(&key) {
             return Ok(*index);
         }
         if self.glyphs.len() >= MAX_SUBSET_GLYPHS {
-            return Err(Error("PDF page has too many distinct Arabic glyphs".into()));
+            return Err(Error("PDF page has too many distinct embedded glyphs".into()));
         }
-        let face = loaded_face(font)?;
+        let face = face_key.face()?;
         let raw = face.font()?;
         let location = skrifa::instance::LocationRef::new(face.instance.coords());
         let glyph = raw.outline_glyphs().get(id.into()).ok_or_else(|| Error("Missing Arabic PDF glyph outline".into()))?;
         let width =
             raw.glyph_metrics(Size::new(1000.0), location).advance_width(id.into()).ok_or_else(|| Error("Missing Arabic PDF glyph width".into()))?;
-        let mut pen = Pen { shear: if italic(font) { 0.212_556_56 } else { 0.0 }, ..Default::default() };
+        let mut pen = Pen { shear: if slanted { 0.212_556_56 } else { 0.0 }, ..Default::default() };
         glyph.draw(DrawSettings::unhinted(Size::new(1000.0), location), &mut pen).map_err(|e| Error(format!("Cannot draw Arabic PDF glyph: {e}")))?;
         if pen.full || self.bytes.saturating_add(pen.path.len()).saturating_add(source.len().saturating_mul(2)) > MAX_SUBSET_BYTES {
             return Err(Error("Arabic PDF outlines exceed the page size limit".into()));
@@ -481,13 +640,15 @@ impl Subset {
         Ok(index)
     }
 
-    pub(crate) fn text(&mut self, font: Font, text: &str, size: f32, direction: TextDirection) -> Result<String, Error> {
+    /// The content operators for `text`, and whether a run of it is set in `font`'s standard face.
+    pub(crate) fn text(&mut self, font: Font, text: &str, size: f32, direction: TextDirection) -> Result<(String, bool), Error> {
         let layout = layout(font, text, direction)?;
         let mut out = format!("/Span << /ActualText {} >> BDC\nBT\n", unicode_string(text, true));
+        let mut standard = false;
         for item in layout.items {
             match item {
-                Item::Glyph { id, x, y, source } => {
-                    let index = self.insert(font, id, source)?;
+                Item::Glyph { face, id, x, y, source } => {
+                    let index = self.insert(font, face, id, source)?;
                     let _ = writeln!(
                         out,
                         "/A{} {} Tf 1 0 0 1 {} {} Tm <{:02X}> Tj",
@@ -499,6 +660,7 @@ impl Subset {
                     );
                 }
                 Item::Latin { text, x } => {
+                    standard = true;
                     let _ = writeln!(out, "/F{} {} Tf 1 0 0 1 {} 0 Tm {} Tj", font.index() + 1, n(size), n(x * size / 1000.0), pdf_string(&text));
                 }
                 Item::Ext { text, x } => {
@@ -521,7 +683,7 @@ impl Subset {
             }
         }
         out.push_str("ET\nEMC");
-        Ok(out)
+        Ok((out, standard))
     }
 
     /// Writes the subset fonts into `out` and returns their page resource entries.
@@ -671,11 +833,12 @@ mod tests {
     #[test]
     fn line_breaks_never_use_the_embedded_face() {
         for ch in ['\n', '\r', '\u{2028}', '\u{2029}'] {
-            assert!(!super::embeddable(true, ch), "{ch:?}");
+            assert_eq!(super::embedded_face(Some(0), Some(0), ch), None, "{ch:?}");
         }
-        assert!(super::embeddable(true, 'م'));
-        assert!(super::embeddable(false, '\u{200f}'));
-        assert!(!super::embeddable(false, 'A'));
+        assert_eq!(super::embedded_face(Some(1), Some(0), 'م'), Some(1));
+        assert_eq!(super::embedded_face(None, None, '\u{200f}'), Some(0), "a control alone joins the first face");
+        assert_eq!(super::embedded_face(None, Some(1), '\u{200f}'), Some(1), "a control stays with the face around it");
+        assert_eq!(super::embedded_face(None, Some(0), 'A'), None);
     }
 
     #[test]
@@ -697,5 +860,37 @@ mod tests {
         assert_eq!(super::bundled_match(&[], false), None);
         assert_eq!(super::bundled_fallback(&[("Noto Sans Arabic:Bold", BOLD)], false), None);
         assert_eq!(super::bundled_fallback(&[("Noto Sans Arabic:Regular", REGULAR)], true), Some(("Noto Sans Arabic:Regular", REGULAR)));
+    }
+
+    /// A copy of the bundled Arabic face under a name nobody looks for, in a folder of its own.
+    fn arabic_face_in_a_folder(tag: &str) -> Option<std::path::PathBuf> {
+        let (_, bytes) = super::ARABIC_FONTS.iter().find(|(name, _)| !name.ends_with(":Bold"))?;
+        let dir = std::env::temp_dir().join(format!("gridcraft-arabic-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("brand")).ok()?;
+        std::fs::write(dir.join("brand/House-Regular.ttf"), bytes).ok()?;
+        std::fs::write(dir.join("brand/notes.txt"), b"not a font").ok()?;
+        Some(dir)
+    }
+
+    #[test]
+    fn an_installed_arabic_face_of_any_name_is_found() {
+        // Builds without bundled faces have nothing to copy; the lookup is the same either way.
+        let Some(dir) = arabic_face_in_a_folder("any-name") else { return };
+        let regular = super::find_face(&[], std::slice::from_ref(&dir), false);
+        assert!(matches!(regular, Ok(Some(ref face)) if !face.synthetic_bold), "found in a sub-folder under its own name");
+        // No bold face installed: bold text is the regular face, emboldened.
+        let bold = super::find_face(&[], std::slice::from_ref(&dir), true);
+        assert!(matches!(bold, Ok(Some(ref face)) if face.synthetic_bold || super::has_weight_axis(&face.bytes)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_folder_of_other_files_is_not_an_error() {
+        let dir = std::env::temp_dir().join(format!("gridcraft-arabic-none-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a/b/c/d")).unwrap();
+        std::fs::write(dir.join("a/Latin.ttf"), b"not really a font").unwrap();
+        std::fs::write(dir.join("a/b/c/d/Deep.ttf"), b"too deep to be read").unwrap();
+        assert!(matches!(super::find_face(&[], std::slice::from_ref(&dir), false), Ok(None)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

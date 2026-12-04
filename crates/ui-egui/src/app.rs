@@ -60,6 +60,7 @@ impl SheetApp {
             prepared_fonts: false,
             fonts_bound: Vec::new(),
             fonts_seen: (0, 0),
+            fonts_generation: 0,
             fonts_rebind: false,
             fonts_han: None,
             effective_dark: false,
@@ -215,6 +216,11 @@ impl SheetApp {
         // The language the widgets translate with this frame (see `i18n::current`).
         i18n::set_current(&ctx, self.ui.language);
         let t = theme::Tokens::get(&ctx);
+        // A view-only viewer has no title bar (Search, Share, Save) and no File tab, whatever its
+        // address asked for (`VIEW_ONLY_HIDES`).
+        if self.session.view_only() {
+            self.chrome = crate::Chrome { title_bar: false, file_tab: false };
+        }
         // A host can turn the File tab off while Backstage is already open: close it.
         if !self.chrome.file_tab {
             self.backstage = None;

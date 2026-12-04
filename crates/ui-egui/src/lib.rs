@@ -88,6 +88,12 @@ mod state;
 
 pub use clock::{monotonic_ms, now_ms};
 pub use services::{Chrome, Inbox, Services};
+
+/// What a view-only viewer (the lock, `file.viewOnly`) does not have at all: besides the title
+/// bar (Search, Share, Save, Undo) and the File tab, which it never draws, the command search
+/// these dialogs open from the ribbon or the keyboard. No key brings them back (FINDINGS UPS-12
+/// in Ask AI).
+pub const VIEW_ONLY_HIDES: &[&str] = &["commandSearch"];
 pub use state::{NoticeKind, OpenWindow, SaveAnswer, SheetView};
 pub mod desktop_theme;
 
@@ -286,6 +292,8 @@ pub struct SheetApp {
     /// The open workbooks' (uid, revision), folded, that `fonts_bound` was computed for, so the
     /// style tables are walked only when a workbook changes.
     fonts_seen: (u64, u64),
+    /// [`fonts::added_generation`] when `fonts_bound` was bound: a font added since binds again.
+    fonts_generation: u64,
     /// Set while a font-set change is pending activation: skip this frame's paint, like the
     /// startup `fonts_ready` gate (egui applies new definitions at the next pass).
     fonts_rebind: bool,
@@ -374,6 +382,9 @@ pub fn clean_error(e: &str) -> String {
 pub fn cell(r: u32, c: u32) -> CellRef {
     CellRef::new(r, c)
 }
+
+#[cfg(test)]
+mod view_only_tests;
 
 #[cfg(test)]
 mod viewport_command_tests {

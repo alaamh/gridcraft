@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
+pub mod cells;
 pub mod cf;
 pub mod chart_data;
 mod chart_svg;
@@ -26,6 +27,7 @@ pub mod record;
 pub mod sample;
 pub mod selection;
 pub mod tables;
+pub mod view_only;
 pub mod windows;
 
 use std::sync::Arc;
@@ -575,6 +577,8 @@ pub struct Session {
     /// Measures cell text for AutoFit Column Width. Without it (CLI, MCP) AutoFit uses
     /// [`cmd::format::approx_text_width`].
     pub text_width: Option<TextWidth>,
+    /// The host's view-only lock ([`view_only`]): on for the rest of the session.
+    view_only: bool,
 }
 
 impl Session {
@@ -716,7 +720,17 @@ impl Session {
     /// unless an undo group is open on the document (the group then makes the step).
     /// Panics inside commands are caught and reported; the workbook is restored.
     pub fn execute(&mut self, id: &str, params: Json) -> Result<Json> {
+        let ran = self.execute_unheld(id, params);
+        // A workbook the command opened is protected as the others are (`view_only`).
+        self.hold_view_only();
+        ran
+    }
+
+    fn execute_unheld(&mut self, id: &str, params: Json) -> Result<Json> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        if let Some(why) = view_only::refusal(self, spec) {
+            return Err(EngineError::Disabled(id.to_string(), why.to_string()));
+        }
         if let Err(why) = (spec.enabled)(self) {
             return Err(EngineError::Disabled(id.to_string(), why));
         }
