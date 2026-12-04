@@ -422,6 +422,7 @@ fn style_of(f: &x::CellFormat) -> Style {
         font: font_of(&f.font),
         num_fmt: if f.number_format.eq_ignore_ascii_case("General") { NumFmt::default() } else { NumFmt::new(&f.number_format) },
         protection: Protection { locked: f.locked, hidden: f.hidden },
+        quote_prefix: false,
         align: Alignment {
             h: match a.h {
                 x::HAlign::Left => HAlign::Left,
