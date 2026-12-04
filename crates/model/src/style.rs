@@ -410,6 +410,10 @@ pub struct Style {
     /// Number format code; "General" by default.
     pub num_fmt: NumFmt,
     pub protection: Protection,
+    /// The cell format's quote prefix (`quotePrefix` on its `xf`): text that reads as a formula,
+    /// a number or a date stays text when the cell is edited. Kept through a read and a save.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quote_prefix: bool,
     /// Differential formats only.
     #[serde(default)]
     pub dxf_stated: DxfStated,

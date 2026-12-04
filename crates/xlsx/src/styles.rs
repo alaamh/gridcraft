@@ -342,6 +342,7 @@ fn read_xf(xf: &El, fonts: &[Font], fills: &[Fill], borders: &[Borders], fmts: &
     if let Some(p) = xf.child("protection") {
         s.protection = read_protection(p);
     }
+    s.quote_prefix = xf.flag("quotePrefix", false);
     s
 }
 
@@ -730,6 +731,9 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
         }
         if border != 0 {
             xfs.push_str(" applyBorder=\"1\"");
+        }
+        if st.quote_prefix {
+            xfs.push_str(" quotePrefix=\"1\"");
         }
         let al = alignment_xml(&st.align);
         let pr = protection_xml(&st.protection);
